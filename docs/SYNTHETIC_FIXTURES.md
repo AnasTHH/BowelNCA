@@ -39,6 +39,29 @@ Custom phantoms: build a `PhantomSpec` from `Tube`, `Blob` and `BodyEllipsoid` s
 | Float32 | The image is computed in float64 and rounded once to float32 (round to nearest even). NaN voxels (`nan_voxels`) are set after rounding |
 | Seed | Integer in `0 .. 2^64 - 1`; it changes only the noise |
 
+## Affine scope: axis-aligned only
+
+P1 generates **only axis-aligned affines**: the 48 combinations of axis order and axis direction (orientation codes), each with its own spacing and origin. It does **not** generate oblique (rotated) or sheared affines, and the 48 orientation tests are **not evidence of oblique support**. Later packages (P3 preprocessing, P4 inverse mapping) must not cite P1's tests as coverage of oblique acquisitions; if oblique fixtures are needed, they require a separately reviewed change.
+
+This is the frozen P1 specification, not a narrowing of it: the specification defines `PhantomSpec` by "shape, spacing_mm, orientation (for example RAS, LPS, a coronal LSA axis order), origin_mm, structures, noise sigma" and requires tests "for each of the 48 axis permutations and flips". The phrase "arbitrary affines" in the first version of the P1 issue text was inaccurate and has been corrected.
+
+## Supported numerical ranges
+
+Inputs outside these ranges are rejected with `ValueError` when the spec or structure is built, so intermediate values stay finite and the float32 image cannot overflow:
+
+| Quantity | Supported range |
+|---|---|
+| Origin, centreline points, ellipsoid centres | absolute value at most 1e6 mm |
+| Voxel spacing (per axis) | 1e-3 mm to 1e3 mm |
+| Tube radius, ellipsoid semi-axes | 1e-3 mm to 1e5 mm |
+| Tube segment length | at least 1e-3 mm |
+| Structure and background intensity | absolute value at most 1e6 |
+| Noise sigma | 0 to 1e6 |
+| Phantom size | at most 4,000,000 voxels |
+| NaN voxel indices | three genuine integers (Python `int` or NumPy integer; not `bool`, float or string) inside the shape, no duplicates |
+
+`make_phantom` additionally checks the affine, world coordinates, distance fields, clearance distances, intensities, noise and the float64 and float32 images for non-finite values and raises `NumericalRangeError` (a `ValueError`) if any appears. These checks do not depend on the caller's NumPy settings: floating-point warnings are suppressed inside `make_phantom` and replaced by explicit checks, and the clearance test fails closed (a NaN distance counts as a violation). The only NaNs ever produced are the declared `nan_voxels`, written after all checks.
+
 ## Presets
 
 All presets use seed 0 for the golden digests in `tests/python/golden/p1_digests.json`.
@@ -93,4 +116,4 @@ python tests/python/p1_digests.py check               # NumPy regeneration vs go
 python tests/python/p1_digests.py check-independent   # pure-Python regeneration vs golden
 ```
 
-The lock pins NumPy 1.24.4 (the version planned for the Xavier stack), pytest and hypothesis with hashes, for Python 3.8 to 3.10. Nothing is installed on the Xavier for P1. Tests write nothing inside the repository (Hypothesis keeps no example database; the pytest cache is disabled).
+The lock pins NumPy 1.24.4 (the version planned for the Xavier stack), pytest and hypothesis with hashes, for Python 3.8 to 3.10. Nothing is installed on the Xavier for P1. Tests write nothing inside the repository (Hypothesis keeps no example database; the pytest cache is disabled). Set `PYTHONDONTWRITEBYTECODE=1` to avoid bytecode caches as well. CI enforces this with `scripts/check_tree_unchanged.sh`, which compares an inventory of the whole checkout (Git-ignored files included, `.git` excluded) before and after the run; `tests/test_tree_guard.sh` shows that it catches ignored, modified, deleted and permission-changed files.

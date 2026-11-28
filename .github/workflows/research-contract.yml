@@ -52,6 +52,9 @@ jobs:
       - name: Proposed installer, smoke test and workspace verifier (stubbed, no network, no installs)
         run: bash tests/test_proposed_scripts.sh
 
+      - name: Checkout write guard detects ignored, modified and deleted files
+        run: bash tests/test_tree_guard.sh
+
   # D19 P1: synthetic fixture tests, CPU only, synthetic data only. Runs on
   # x86_64 and ARM64 hosted runners to confirm the golden digests per
   # environment (docs/SYNTHETIC_FIXTURES.md). No secrets, no artifacts.
@@ -59,6 +62,9 @@ jobs:
     name: p1-synthetic (${{ matrix.os }}, py${{ matrix.python }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    env:
+      # No bytecode or tool caches inside the checkout (review P1-F03).
+      PYTHONDONTWRITEBYTECODE: '1'
     strategy:
       fail-fast: false
       matrix:
@@ -79,6 +85,9 @@ jobs:
       - name: Environment
         run: python -c "import platform, numpy; print(platform.python_version(), platform.machine(), 'numpy', numpy.__version__)"
 
+      - name: Snapshot the checkout, ignored files included (stored outside it)
+        run: bash scripts/check_tree_unchanged.sh snapshot "$RUNNER_TEMP/p1-tree-before.tsv"
+
       - name: P1 test suite (must finish in under 30 s)
         run: |
           set -euo pipefail
@@ -94,11 +103,9 @@ jobs:
       - name: Golden digests, independent pure-Python regeneration
         run: python tests/python/p1_digests.py check-independent
 
-      - name: Tests wrote nothing inside the repository
-        run: |
-          set -euo pipefail
-          dirty="$(git status --porcelain --untracked-files=all --ignored=no)"
-          [ -z "$dirty" ] || { echo "working tree changed during the test run"; git status --short; exit 1; }
+      - name: Tests wrote nothing inside the checkout, ignored files included
+        if: always()
+        run: bash scripts/check_tree_unchanged.sh compare "$RUNNER_TEMP/p1-tree-before.tsv"
 
   # Secret scanning. Output is redacted and no scan report or artifact is
   # uploaded; findings are investigated privately, never pasted into issues.

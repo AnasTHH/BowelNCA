@@ -42,6 +42,18 @@ MAX_VOXELS = 4000000
 MAX_LABEL = 255
 PROFILES = ("quadratic", "flat")
 
+# Supported numerical ranges (P1-F01). Inputs outside them are rejected when
+# the spec or structure is built, so every intermediate value stays finite
+# and the float32 image cannot overflow. make_phantom also checks the
+# intermediates and the output explicitly and raises NumericalRangeError,
+# whatever the caller's NumPy warning or error settings are.
+MAX_ABS_COORD_MM = 1.0e6           # origin, centreline points, centres
+SPACING_RANGE_MM = (1.0e-3, 1.0e3)  # voxel spacing per axis
+SIZE_RANGE_MM = (1.0e-3, 1.0e5)    # tube radius, ellipsoid semi-axes
+MIN_SEGMENT_MM = 1.0e-3            # minimum tube segment length
+MAX_ABS_INTENSITY = 1.0e6          # structure and background intensity
+MAX_NOISE_SIGMA = 1.0e6
+
 # Orientation letters: (world axis, sign). World axes: 0 = x (R+),
 # 1 = y (A+), 2 = z (S+).
 _LETTER = {
@@ -79,22 +91,47 @@ def _finite_float(value, what):
     return out
 
 
-def _positive_float(value, what):
+def _ranged(value, what, lo, hi):
+    """Finite float with lo <= value <= hi."""
     out = _finite_float(value, what)
-    if out <= 0.0:
-        raise ValueError("%s must be > 0" % what)
+    if not lo <= out <= hi:
+        raise ValueError("%s must be in [%g, %g]" % (what, lo, hi))
     return out
 
 
-def _vec3(value, what, positive=False):
+def _vec3(value, what, lo=-MAX_ABS_COORD_MM, hi=MAX_ABS_COORD_MM):
     try:
         items = tuple(value)
     except TypeError:
         raise TypeError("%s must be a sequence of 3 numbers" % what)
     if len(items) != 3:
         raise ValueError("%s must have exactly 3 elements" % what)
-    conv = _positive_float if positive else _finite_float
-    return tuple(conv(v, what) for v in items)
+    return tuple(_ranged(v, what, lo, hi) for v in items)
+
+
+def _index3(value, shape):
+    """Three genuine integer voxel indices within shape (P1-F02).
+
+    Python int or NumPy integer only; bool, float, str and anything else is
+    rejected before any conversion, so no value can select another voxel.
+    """
+    try:
+        items = tuple(value)
+    except TypeError:
+        raise TypeError("nan_voxels entries must be sequences of 3 integers")
+    if len(items) != 3:
+        raise ValueError("nan_voxels entries must have exactly 3 indices")
+    for v in items:
+        if isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, np.integer)):
+            raise TypeError("nan_voxels indices must be integers (not bool, float or str)")
+    idx = tuple(int(v) for v in items)
+    if any(not 0 <= idx[c] < shape[c] for c in range(3)):
+        raise ValueError("nan_voxels entry out of bounds")
+    return idx
+
+
+class NumericalRangeError(ValueError):
+    """An intermediate or output value of make_phantom is not finite."""
 
 
 def _label(value, what="source_label"):
@@ -140,12 +177,13 @@ class Tube:
         if len(pts) < 2:
             raise ValueError("Tube needs at least 2 centreline points")
         for a, b in zip(pts[:-1], pts[1:]):
-            if a == b:
-                raise ValueError("Tube has a zero-length segment")
+            length = math.sqrt(((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2) + (b[2] - a[2]) ** 2)
+            if not length >= MIN_SEGMENT_MM:
+                raise ValueError("Tube segment shorter than MIN_SEGMENT_MM (%g mm)" % MIN_SEGMENT_MM)
         _set(self, "points_mm", pts)
-        _set(self, "radius_mm", _positive_float(self.radius_mm, "Tube.radius_mm"))
+        _set(self, "radius_mm", _ranged(self.radius_mm, "Tube.radius_mm", *SIZE_RANGE_MM))
         _set(self, "source_label", _label(self.source_label))
-        _set(self, "intensity", _finite_float(self.intensity, "Tube.intensity"))
+        _set(self, "intensity", _ranged(self.intensity, "Tube.intensity", -MAX_ABS_INTENSITY, MAX_ABS_INTENSITY))
         _set(self, "profile", _profile(self.profile))
 
     kind = "tube"
@@ -175,9 +213,9 @@ class Blob:
 
     def __post_init__(self):
         _set(self, "centre_mm", _vec3(self.centre_mm, "centre_mm"))
-        _set(self, "semi_axes_mm", _vec3(self.semi_axes_mm, "semi_axes_mm", positive=True))
+        _set(self, "semi_axes_mm", _vec3(self.semi_axes_mm, "semi_axes_mm", *SIZE_RANGE_MM))
         _set(self, "source_label", _label(self.source_label))
-        _set(self, "intensity", _finite_float(self.intensity, "intensity"))
+        _set(self, "intensity", _ranged(self.intensity, "intensity", -MAX_ABS_INTENSITY, MAX_ABS_INTENSITY))
         _set(self, "profile", _profile(self.profile))
 
     def canonical(self):
@@ -235,7 +273,7 @@ def orientation_affine(orientation, spacing_mm, origin_mm):
     the translation column is origin_mm, the world centre of voxel (0, 0, 0).
     """
     orientation = _orientation(orientation)
-    spacing = _vec3(spacing_mm, "spacing_mm", positive=True)
+    spacing = _vec3(spacing_mm, "spacing_mm", *SPACING_RANGE_MM)
     origin = _vec3(origin_mm, "origin_mm")
     affine = np.zeros((4, 4), dtype=np.float64)
     for c, letter in enumerate(orientation):
@@ -268,6 +306,8 @@ def spacing_from_affine(affine):
             v = float(a[w, c])
             s = s + v * v
         out.append(math.sqrt(s))
+    if not all(math.isfinite(v) for v in out):
+        raise NumericalRangeError("spacing read back from the affine is not finite")
     return tuple(out)
 
 
@@ -318,7 +358,7 @@ class PhantomSpec:
         if shape[0] * shape[1] * shape[2] > MAX_VOXELS:
             raise ValueError("phantom larger than MAX_VOXELS (%d)" % MAX_VOXELS)
         _set(self, "shape", shape)
-        _set(self, "spacing_mm", _vec3(self.spacing_mm, "spacing_mm", positive=True))
+        _set(self, "spacing_mm", _vec3(self.spacing_mm, "spacing_mm", *SPACING_RANGE_MM))
         _set(self, "orientation", _orientation(self.orientation))
         _set(self, "origin_mm", _vec3(self.origin_mm, "origin_mm"))
         structures = tuple(self.structures)
@@ -326,17 +366,10 @@ class PhantomSpec:
             if not isinstance(s, (Tube, Blob)):
                 raise TypeError("structures must be Tube, Blob or BodyEllipsoid")
         _set(self, "structures", structures)
-        sigma = _finite_float(self.noise_sigma, "noise_sigma")
-        if sigma < 0.0:
-            raise ValueError("noise_sigma must be >= 0")
-        _set(self, "noise_sigma", sigma)
-        _set(self, "background_intensity", _finite_float(self.background_intensity, "background_intensity"))
-        nans = []
-        for v in self.nan_voxels:
-            idx = tuple(int(x) for x in v)
-            if len(idx) != 3 or any(not 0 <= idx[c] < shape[c] for c in range(3)):
-                raise ValueError("nan_voxels entry out of bounds")
-            nans.append(idx)
+        _set(self, "noise_sigma", _ranged(self.noise_sigma, "noise_sigma", 0.0, MAX_NOISE_SIGMA))
+        _set(self, "background_intensity", _ranged(
+            self.background_intensity, "background_intensity", -MAX_ABS_INTENSITY, MAX_ABS_INTENSITY))
+        nans = [_index3(v, shape) for v in self.nan_voxels]
         if len(set(nans)) != len(nans):
             raise ValueError("nan_voxels has duplicates")
         _set(self, "nan_voxels", tuple(nans))
@@ -510,6 +543,11 @@ class SyntheticVolume:
     seed: int
 
 
+def _require_finite(arr, what):
+    if not bool(np.all(np.isfinite(arr))):
+        raise NumericalRangeError("%s has non-finite values" % what)
+
+
 def _check_seed(seed):
     if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)):
         raise TypeError("seed must be an integer")
@@ -524,24 +562,40 @@ def make_phantom(spec, seed):
     if not isinstance(spec, PhantomSpec):
         raise TypeError("spec must be a PhantomSpec")
     seed = _check_seed(seed)
-    affine = spec.affine
-    x, y, z = world_coordinates(affine, spec.shape)
+    # Floating-point exceptions are neither warned nor raised here; every
+    # intermediate is checked explicitly instead, so behaviour does not
+    # depend on the caller's np.seterr or warning filters (P1-F01).
+    with np.errstate(all="ignore"):
+        affine = spec.affine
+        _require_finite(affine, "affine")
+        x, y, z = world_coordinates(affine, spec.shape)
+        for name, arr in (("x", x), ("y", y), ("z", z)):
+            _require_finite(arr, "world coordinate " + name)
 
-    labels = np.zeros(spec.shape, dtype=np.uint8)
-    image = np.full(spec.shape, spec.background_intensity, dtype=np.float64)
-    for index, structure in enumerate(spec.structures):
-        inside, s, clearance = _structure_field(structure, x, y, z)
-        if bool(np.any(clearance <= BOUNDARY_CLEARANCE_MM)):
-            raise BoundaryClearanceError(
-                "structure %d (%s): a voxel centre lies within %g mm of its boundary"
-                % (index, structure.kind, BOUNDARY_CLEARANCE_MM))
-        labels[inside] = structure.source_label
-        image[inside] = _profile_values(structure, s)[inside]
+        labels = np.zeros(spec.shape, dtype=np.uint8)
+        image = np.full(spec.shape, spec.background_intensity, dtype=np.float64)
+        for index, structure in enumerate(spec.structures):
+            inside, s, clearance = _structure_field(structure, x, y, z)
+            what = "structure %d (%s)" % (index, structure.kind)
+            _require_finite(s, what + " normalised distance")
+            _require_finite(clearance, what + " boundary distance")
+            # Fail closed: NaN compares false, so test for "not clear".
+            if not bool(np.all(clearance > BOUNDARY_CLEARANCE_MM)):
+                raise BoundaryClearanceError(
+                    "%s: a voxel centre lies within %g mm of its boundary" % (what, BOUNDARY_CLEARANCE_MM))
+            values = _profile_values(structure, s)
+            _require_finite(values, what + " intensity")
+            labels[inside] = structure.source_label
+            image[inside] = values[inside]
 
-    if spec.noise_sigma > 0.0:
-        noise = _irwin_hall_noise(seed, labels.size).reshape(spec.shape)
-        image = image + spec.noise_sigma * noise
-    image32 = image.astype(np.float32)
+        if spec.noise_sigma > 0.0:
+            noise = _irwin_hall_noise(seed, labels.size).reshape(spec.shape)
+            _require_finite(noise, "noise")
+            image = image + spec.noise_sigma * noise
+        _require_finite(image, "image (float64)")
+        image32 = image.astype(np.float32)
+        _require_finite(image32, "image (float32)")
+    # Intentional NaNs, only at the declared voxels, after all checks.
     for v in spec.nan_voxels:
         image32[v] = np.float32("nan")
 
@@ -844,7 +898,9 @@ def synthetic_cohort(n, seed, spacing_groups=DEFAULT_SPACING_GROUPS, n_multi_sca
 
 __all__ = [
     "BOUNDARY_CLEARANCE_MM", "DEFAULT_SPACING_GROUPS", "DEFAULT_SPACING_MM", "DIGEST_VERSION",
-    "GENERATOR_VERSION", "PRESET_NAMES", "BodyEllipsoid", "Blob", "BoundaryClearanceError",
+    "GENERATOR_VERSION", "MAX_ABS_COORD_MM", "MAX_ABS_INTENSITY", "MAX_NOISE_SIGMA", "MIN_SEGMENT_MM",
+    "NumericalRangeError", "SIZE_RANGE_MM", "SPACING_RANGE_MM",
+    "PRESET_NAMES", "BodyEllipsoid", "Blob", "BoundaryClearanceError",
     "PhantomSpec", "SyntheticCase", "SyntheticVolume", "Tube", "all_orientations",
     "canonical_digest", "centred_origin", "labels_digest", "make_phantom", "orientation_affine",
     "preset", "preset_spec", "reorient_array", "reorient_spec", "spacing_from_affine",

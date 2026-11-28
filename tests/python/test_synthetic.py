@@ -578,6 +578,169 @@ def test_unknown_preset():
 
 
 # --------------------------------------------------------------------------
+# 9b. Numerical ranges and fail-closed intermediates (review P1-F01)
+# --------------------------------------------------------------------------
+
+def _tiny_spec(**kw):
+    base = dict(shape=(4, 4, 4), spacing_mm=(1.0, 1.0, 1.0), orientation="RAS", origin_mm=(0.1, 0.2, 0.3),
+                structures=(syn.Blob(centre_mm=(1.6, 1.7, 1.8), semi_axes_mm=(1.3, 1.3, 1.3),
+                                     source_label=3, intensity=10.0),))
+    base.update(kw)
+    return syn.PhantomSpec(**base)
+
+
+@pytest.mark.parametrize("make", [
+    lambda: _tiny_spec(background_intensity=1e40),                      # float32 overflow
+    lambda: _tiny_spec(background_intensity=-1e40),
+    lambda: _tiny_spec(noise_sigma=1e40),
+    lambda: _tiny_spec(spacing_mm=(1.0, 1e300, 1.0)),                   # world-coordinate overflow
+    lambda: _tiny_spec(spacing_mm=(1.0, 1e-300, 1.0)),
+    lambda: _tiny_spec(origin_mm=(1e300, 0.0, 0.0)),
+    lambda: syn.Tube(points_mm=((0.0, 0.0, 0.0), (1e-200, 0.0, 0.0)), radius_mm=1.0,
+                     source_label=3, intensity=1.0),                    # squared length underflows to 0
+    lambda: syn.Tube(points_mm=((0.0, 0.0, 0.0), (1e-4, 0.0, 0.0)), radius_mm=1.0,
+                     source_label=3, intensity=1.0),
+    lambda: syn.Tube(points_mm=((0.0, 0.0, 0.0), (1e300, 0.0, 0.0)), radius_mm=1.0,
+                     source_label=3, intensity=1.0),
+    lambda: syn.Tube(points_mm=((0.0, 0.0, 0.0), (1.0, 0.0, 0.0)), radius_mm=1e-200,
+                     source_label=3, intensity=1.0),
+    lambda: syn.Tube(points_mm=((0.0, 0.0, 0.0), (1.0, 0.0, 0.0)), radius_mm=1.0,
+                     source_label=3, intensity=1e40),
+    lambda: syn.Blob(centre_mm=(0.0, 0.0, 0.0), semi_axes_mm=(1e-200, 1.0, 1.0), source_label=3, intensity=1.0),
+    lambda: syn.Blob(centre_mm=(0.0, 0.0, 0.0), semi_axes_mm=(1e300, 1.0, 1.0), source_label=3, intensity=1.0),
+    lambda: syn.Blob(centre_mm=(1e300, 0.0, 0.0), semi_axes_mm=(1.0, 1.0, 1.0), source_label=3, intensity=1.0),
+    lambda: syn.orientation_affine("RAS", (1e300, 1.0, 1.0), (0.0, 0.0, 0.0)),
+])
+@pytest.mark.parametrize("np_errors", ["default", "raise"])
+def test_out_of_range_inputs_rejected(make, np_errors):
+    old = np.seterr(all="raise") if np_errors == "raise" else np.geterr()
+    try:
+        with pytest.raises(ValueError):
+            make()
+    finally:
+        np.seterr(**old)
+
+
+def test_range_limits_themselves_are_accepted():
+    lo, hi = syn.SPACING_RANGE_MM
+    syn.PhantomSpec(shape=(2, 2, 2), spacing_mm=(lo, hi, 1.0), orientation="RAS",
+                    origin_mm=(syn.MAX_ABS_COORD_MM, -syn.MAX_ABS_COORD_MM, 0.0), structures=(),
+                    noise_sigma=syn.MAX_NOISE_SIGMA, background_intensity=-syn.MAX_ABS_INTENSITY)
+    syn.Tube(points_mm=((0.0, 0.0, 0.0), (syn.MIN_SEGMENT_MM, 0.0, 0.0)), radius_mm=syn.SIZE_RANGE_MM[0],
+             source_label=3, intensity=syn.MAX_ABS_INTENSITY)
+
+
+def test_extreme_supported_values_give_finite_float32_image():
+    spec = _tiny_spec(background_intensity=syn.MAX_ABS_INTENSITY, noise_sigma=syn.MAX_NOISE_SIGMA,
+                      structures=(syn.Blob(centre_mm=(1.6, 1.7, 1.8), semi_axes_mm=(1.3, 1.3, 1.3),
+                                           source_label=3, intensity=-syn.MAX_ABS_INTENSITY),))
+    vol = syn.make_phantom(spec, 3)
+    assert np.all(np.isfinite(vol.image))
+
+
+@pytest.mark.parametrize("np_errors", ["default", "raise", "warn"])
+def test_valid_preset_independent_of_numpy_error_settings(np_errors):
+    golden = load_golden()["digests"]
+    old = np.geterr()
+    try:
+        if np_errors != "default":
+            np.seterr(all=np_errors)
+        vol = syn.preset("tube_blob_ras")
+    finally:
+        np.seterr(**old)
+    assert syn.canonical_digest(vol) == golden["tube_blob_ras"]
+
+
+@pytest.mark.parametrize("target,what", [
+    ("_profile_values", "intensity"),
+    ("_irwin_hall_noise", "noise"),
+    ("world_coordinates", "world coordinate"),
+])
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_non_finite_intermediates_fail_closed(monkeypatch, target, what, bad):
+    original = getattr(syn, target)
+
+    def poisoned(*args, **kwargs):
+        out = original(*args, **kwargs)
+        if isinstance(out, tuple):
+            first = out[0].copy()
+            first.flat[0] = bad
+            return (first,) + tuple(out[1:])
+        out = out.copy()
+        out.flat[0] = bad
+        return out
+
+    monkeypatch.setattr(syn, target, poisoned)
+    with pytest.raises(syn.NumericalRangeError, match=what):
+        syn.make_phantom(syn.preset_spec("tube_blob_ras"), 0)
+
+
+def test_nan_clearance_fails_closed(monkeypatch):
+    original = syn._structure_field
+
+    def nan_clearance(structure, x, y, z):
+        inside, s, clearance = original(structure, x, y, z)
+        clearance = clearance.copy()
+        clearance.flat[0] = float("nan")
+        return inside, s, clearance
+
+    monkeypatch.setattr(syn, "_structure_field", nan_clearance)
+    with pytest.raises(ValueError):            # NumericalRangeError, never a silent pass
+        syn.make_phantom(syn.preset_spec("tube_blob_ras"), 0)
+
+
+def test_only_declared_voxels_are_nan():
+    vol = syn.preset("nan_voxel")
+    nan_at = [tuple(int(v) for v in p) for p in np.argwhere(np.isnan(vol.image))]
+    assert nan_at == list(vol.spec.nan_voxels)
+
+
+# --------------------------------------------------------------------------
+# 9c. Strict NaN voxel indices (review P1-F02)
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("entry,exc", [
+    ((1.0, 0, 0), TypeError),
+    ((-0.5, 0, 0), TypeError),
+    ((0.5, 0, 0), TypeError),
+    ((True, 0, 0), TypeError),
+    ((np.bool_(True), 0, 0), TypeError),
+    (("1", 0, 0), TypeError),
+    ((np.float64(1.0), 0, 0), TypeError),
+    ((None, 0, 0), TypeError),
+    ((0, 0), ValueError),
+    ((0, 0, 0, 0), ValueError),
+    ((-1, 0, 0), ValueError),
+    ((4, 0, 0), ValueError),
+    (5, TypeError),
+    ("000", TypeError),
+])
+def test_nan_voxel_index_rejected(entry, exc):
+    with pytest.raises(exc):
+        _tiny_spec(nan_voxels=(entry,))
+
+
+@pytest.mark.parametrize("entry", [
+    (1, 2, 3),
+    (np.int64(1), np.int32(2), np.uint8(3)),
+    (np.intp(1), np.int16(2), np.uint64(3)),
+    [1, 2, 3],
+    np.array([1, 2, 3], dtype=np.int64),
+])
+def test_nan_voxel_integer_types_accepted(entry):
+    spec = _tiny_spec(nan_voxels=(entry,))
+    assert spec.nan_voxels == ((1, 2, 3),)
+    assert all(type(v) is int for v in spec.nan_voxels[0])
+    vol = syn.make_phantom(spec, 0)
+    assert int(np.count_nonzero(np.isnan(vol.image))) == 1 and np.isnan(vol.image[1, 2, 3])
+
+
+def test_nan_voxel_duplicates_rejected_after_type_check():
+    with pytest.raises(ValueError):
+        _tiny_spec(nan_voxels=((1, 2, 3), (np.int64(1), 2, 3)))
+
+
+# --------------------------------------------------------------------------
 # 10. Property tests over bounded random specs
 # --------------------------------------------------------------------------
 
@@ -596,7 +759,8 @@ def random_spec(draw):
         label = draw(st.integers(0, 10))
         if draw(st.booleans()):
             pts = tuple((draw(coord), draw(coord), draw(coord)) for _ in range(draw(st.integers(2, 4))))
-            assume(all(a != b for a, b in zip(pts[:-1], pts[1:])))
+            assume(all(math.sqrt(sum((q - r) ** 2 for q, r in zip(a, b))) >= 2 * syn.MIN_SEGMENT_MM
+                       for a, b in zip(pts[:-1], pts[1:])))
             structures.append(syn.Tube(points_mm=pts, radius_mm=draw(pos), source_label=label,
                                        intensity=draw(st.floats(0.0, 1000.0))))
         else:
