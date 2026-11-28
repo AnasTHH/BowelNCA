@@ -52,6 +52,54 @@ jobs:
       - name: Proposed installer, smoke test and workspace verifier (stubbed, no network, no installs)
         run: bash tests/test_proposed_scripts.sh
 
+  # D19 P1: synthetic fixture tests, CPU only, synthetic data only. Runs on
+  # x86_64 and ARM64 hosted runners to confirm the golden digests per
+  # environment (docs/SYNTHETIC_FIXTURES.md). No secrets, no artifacts.
+  p1-synthetic:
+    name: p1-synthetic (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        python: ['3.8', '3.10']
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0, pinned commit
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0, pinned commit
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install hash-pinned CPU test dependencies
+        run: python -m pip install --disable-pip-version-check --no-input --require-hashes -r env/dev/requirements-dev.lock
+
+      - name: Environment
+        run: python -c "import platform, numpy; print(platform.python_version(), platform.machine(), 'numpy', numpy.__version__)"
+
+      - name: P1 test suite (must finish in under 30 s)
+        run: |
+          set -euo pipefail
+          start=$(date +%s)
+          python -m pytest -q --durations=5
+          elapsed=$(( $(date +%s) - start ))
+          echo "P1 suite wall-clock: ${elapsed} s"
+          [ "$elapsed" -lt 30 ] || { echo "P1 suite exceeded 30 s"; exit 1; }
+
+      - name: Golden digests, NumPy regeneration
+        run: python tests/python/p1_digests.py check
+
+      - name: Golden digests, independent pure-Python regeneration
+        run: python tests/python/p1_digests.py check-independent
+
+      - name: Tests wrote nothing inside the repository
+        run: |
+          set -euo pipefail
+          dirty="$(git status --porcelain --untracked-files=all --ignored=no)"
+          [ -z "$dirty" ] || { echo "working tree changed during the test run"; git status --short; exit 1; }
+
   # Secret scanning. Output is redacted and no scan report or artifact is
   # uploaded; findings are investigated privately, never pasted into issues.
   secret-scan:
