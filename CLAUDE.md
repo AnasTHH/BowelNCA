@@ -45,3 +45,7 @@ Security boundaries must be enforced by SSH permissions, dataset ACLs and separa
 - One issue/branch per coherent change. Tests + docs in the same PR. Do not conflate source-derived observations with measured new results.
 - Prefer pinned deterministic dependencies, explicit physical units, original-grid metric checks, synthetic test fixtures, clean logs and reproducible commands.
 - Include clear implementation rationale and unresolved blockers; do not silently patch science decisions.
+
+## Project status
+
+Before ending a session that changed this project's state (finished work, a decision, a new or cleared blocker, or a change of plan), update `docs/STATUS.md` following the Projects Dashboard status convention: set `updated` to today, keep `next` to at most three items, and keep the body under 40 lines. Commit it with the work. If nothing changed, leave it alone. Never put secrets, personal data, private hostnames or private links in it.
