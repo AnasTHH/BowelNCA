@@ -10,6 +10,14 @@
 # level) except the .git directory: entry type, permission bits, size and
 # SHA-256 of regular files, and symlink targets. Nothing is followed. The
 # snapshot file must live OUTSIDE ROOT so the check does not see itself.
+# Paths and symlink targets are hex-encoded byte for byte (od -v: no
+# suppression of repeated blocks), so every record is unambiguous whatever
+# characters a name contains (review P1-F03a).
+#
+# Scope: this is a before/after inventory comparison. It is not a security
+# sandbox, and it cannot see transient writes that are undone before the
+# comparison, or changes outside ROOT. It complements, and does not
+# replace, the repository policy and publication checks.
 #
 # Exit status: 0 unchanged (compare) or snapshot written, 1 changes found,
 # 2 usage error, 3 internal error. Output names changed paths only when
@@ -30,6 +38,9 @@ snap_dir="$(cd "$(dirname "$snap")" 2>/dev/null && pwd -P)" || die 'snapshot dir
 case "$snap_dir/" in "$root"/*) die 'snapshot file must be outside the checked directory' ;; esac
 snap="$snap_dir/$(basename "$snap")"
 
+# hex_bytes: lossless lowercase hex of stdin, one line, no separators.
+hex_bytes() { od -An -v -tx1 | tr -d ' \n'; }
+
 hash_file() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum -- "$1" | cut -d' ' -f1
   else shasum -a 256 -- "$1" | cut -d' ' -f1; fi
@@ -42,7 +53,9 @@ inventory() {
     rel="${path#./}"
     full="$root/$rel"
     if [ -L "$full" ]; then
-      kind=l; extra="$(readlink -- "$full")" || die 'readlink failed'
+      # readlink appends exactly one newline; encoding it keeps the
+      # target's own trailing newlines distinguishable.
+      kind=l; extra="$(readlink -- "$full" | hex_bytes)" || die 'readlink failed'
     elif [ -d "$full" ]; then
       kind=d; extra=-
     elif [ -f "$full" ]; then
@@ -53,7 +66,7 @@ inventory() {
     mode="$(stat -c %a -- "$full" 2>/dev/null || stat -f %Lp -- "$full")" || die 'stat failed'
     size="$(stat -c %s -- "$full" 2>/dev/null || stat -f %z -- "$full")" || die 'stat failed'
     # Encode the path so names with newlines or tabs stay on one record.
-    printf '%s\t%s\t%s\t%s\t%s\n' "$(printf '%s' "$rel" | od -An -tx1 | tr -d ' \n')" "$kind" "$mode" "$size" "$extra"
+    printf '%s\t%s\t%s\t%s\t%s\n' "$(printf '%s' "$rel" | hex_bytes)" "$kind" "$mode" "$size" "$extra"
   done
 }
 

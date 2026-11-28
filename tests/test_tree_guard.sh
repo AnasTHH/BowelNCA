@@ -65,5 +65,41 @@ out="$(bash "$guard" compare "$snap" "$repo" 2>&1 || true)"
 grep -q 'path withheld' <<<"$out" || { printf 'FAIL: unusual path not withheld\n'; fail=1; }
 rm -f "$repo/src/odd name.pyc"
 
+# Lossless encoding (review P1-F03a): names and symlink targets that differ
+# only in the length of a repeated run must not collapse to one record, as
+# they did when od suppressed repeated output blocks.
+rename_case() {  # rename_case DESCRIPTION OLD NEW
+  local what="$1" old="$2" new="$3" s="$snaps/rename.tsv"
+  printf 'x' > "$repo/src/$old"
+  bash "$guard" snapshot "$s" "$repo" >/dev/null || { printf 'FAIL: snapshot (%s)\n' "$what"; fail=1; }
+  mv "$repo/src/$old" "$repo/src/$new"
+  expect 1 "$what" -- bash "$guard" compare "$s" "$repo"
+  rm -f "$repo/src/$new"
+}
+a60="$(printf 'a%.0s' $(seq 60))" a76="$(printf 'a%.0s' $(seq 76))"
+rename_case 'rename between repeated-block names (60 to 76 a)' "$a60" "$a76"
+rename_case 'rename between repeated-block names (32 to 48 b)' "$(printf 'b%.0s' $(seq 32))" "$(printf 'b%.0s' $(seq 48))"
+rename_case 'rename to a name containing a newline' 'plain.pyc' $'two\nlines.pyc'
+rename_case 'rename to a name containing a tab' 'plain.pyc' $'tab\there.pyc'
+
+retarget_case() {  # retarget_case DESCRIPTION OLD_TARGET NEW_TARGET
+  local what="$1" s="$snaps/link.tsv"
+  ln -s -- "$2" "$repo/src/link"
+  bash "$guard" snapshot "$s" "$repo" >/dev/null || { printf 'FAIL: snapshot (%s)\n' "$what"; fail=1; }
+  # Every record has exactly five tab-separated fields: no raw tab or
+  # newline from a name or target can split or merge records.
+  awk -F'\t' 'NF != 5 { bad = 1 } END { exit bad }' "$s" \
+    || { printf 'FAIL: malformed inventory record (%s)\n' "$what"; fail=1; }
+  rm -f "$repo/src/link"; ln -s -- "$3" "$repo/src/link"
+  expect 1 "$what" -- bash "$guard" compare "$s" "$repo"
+  rm -f "$repo/src/link"
+}
+retarget_case 'symlink retargeted between repeated-block targets' "$(printf 'c%.0s' $(seq 40))" "$(printf 'c%.0s' $(seq 56))"
+retarget_case 'symlink target containing a tab' $'x\ty' $'x\tz'
+retarget_case 'symlink target containing a newline' $'x\ny' $'x\nz'
+retarget_case 'symlink target differing only by a trailing newline' 't' $'t\n'
+retarget_case 'symlink target with tab versus newline' $'x\ty' $'x\ny'
+expect 0 'tree passes again after the rename and symlink cases' -- bash "$guard" compare "$snap" "$repo"
+
 if [ "$fail" -ne 0 ]; then exit 1; fi
-printf 'PASS: tree guard detects ignored, modified, deleted and permission changes\n'
+printf 'PASS: tree guard detects ignored, modified, deleted, permission, rename and symlink-target changes\n'
