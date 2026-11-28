@@ -37,6 +37,11 @@ Build, assess, and document a lightweight **3D OctreeNCA** segmentation approach
 | Code licensing | Check OctreeNCA redistribution/modification rights before incorporating third-party source in a public repository | Publicly readable GitHub source does not necessarily grant a license |
 | Reference standard | One released consensus reference mask per canonical scan; source paper reports multiple readers in annotation process | Avoids inaccurate 'one human annotator' framing |
 | Research phases | Keep Xavier exploration distinct from confirmatory UoN HPC and final testing | Preserves permissions and scientific independence |
+| Stage 1 split (D24, approved 26 Nov 2026 (20:16 UTC)) | Stage 1 becomes **1A** (Xavier environment and bounded CUDA validation) and **1B** (upstream reproduction); the GPU smoke test moves from Stage 0 to 1A | Environment work does not depend on the upstream license and has different risks |
+| Private split artefacts (D31, approved 26 Nov 2026 (20:16 UTC)) | Real identifiers, the split manifest and its sidecar, the allowed-transfer manifest and restricted hashes stay in private research storage; never in the public repository | The repository is public (D16) |
+| Evaluation policy (D28, approved with amendment 26 Nov 2026 (21:53 UTC)) | Probabilities interpolated linearly to the original acquisition grid, then discretized there (threshold for A/B, argmax for D); the same procedure for nnU-Net after verifying its export; policy frozen before final testing; reference labels nearest-neighbour | Avoids discretizing on the resampled model grid and keeps all arms and baselines on one evaluation path |
+| Synthetic parallel development (D19, approved 26 Nov 2026 (21:53 UTC)) | Backbone-independent packages P1, P2, P4, P7, P8 built and tested on synthetic data, CPU only, before Stage 1 closes | Uses the license wait; no real data, upstream code, GPU or paid compute |
+| Evaluation definitions (D26, D27, D29, D30, approved 26 Nov 2026 (20:16 UTC)) | Empty-case rules with failure counts and denominators, HD95 definition, spacing stratification principles and Selection30 composition, as recorded in `docs/DECISIONS.md` (boundary-voxel surfaces and the stratification parameters are proposed details, not yet approved). Threshold/inverse-mapping order fixed by D28 (approved with amendment, 26 Nov 2026 (21:53 UTC)) | Fixed before any comparison |
 
 ## 3. Dataset, anatomy, and source-of-truth rules
 
@@ -75,10 +80,10 @@ If and only if the audit confirms **102 eligible independent scans** and no pati
 - Test: **52 canonical cases**, locked away from training and Xavier.
 - Development: **50 canonical cases**, comprising `train40 = 40` and `validation10 = 10`.
 - Nested training subsets: `train20` subset `train30` subset `train40`.
-- Fixed seed **42**; stratify by acquisition/in-plane-spacing groups while documenting how singleton/outlier spacing cases are allocated.
+- Fixed seed **42**; stratify by acquisition spacing with explicit handling of rare spacing groups and patient-level independence (D29). Proposed parameters, to be confirmed before the real-data split freeze: in-plane spacing rounded to 0.01 mm; groups with fewer than 3 cases pooled into one "other" stratum.
 - Manifest must contain source dataset version and hashes, canonical/excluded IDs, duplicate-group identifiers, split assignments and ordering, algorithm version, and generation seed.
 
-Use a separate `splits.json.sha256` sidecar file, or hash the canonical JSON *excluding* any self-checksum field. **Do not put a file's full SHA-256 within the same bytes being hashed**. Commit the manifest and sidecar, validate their equality in CI, and treat revisions as signed-off amendments. Never silently overwrite the frozen split.
+Use a separate `splits.json.sha256` sidecar file, or hash the canonical JSON *excluding* any self-checksum field. **Do not put a file's full SHA-256 within the same bytes being hashed**. Keep the manifest and sidecar in **private research storage** (D31, amending v1.2), validate their equality there with the same tested code that CI runs on synthetic fixtures, and treat revisions as signed-off amendments. Never silently overwrite the frozen split.
 
 If eligibility count differs from 102, patient identity is ambiguous, or duplicate checks fail, **stop** and propose a revised split; do not force a 40/10/52 partition to make counts fit.
 
@@ -86,7 +91,7 @@ If eligibility count differs from 102, patient identity is ambiguous, or duplica
 
 - **Restricted data steward environment (local secured machine or institutional storage):** source data, all masks, alternate annotations, duplicate audit, full split, and later approved final evaluation. Only an authorized human/data-steward process holds the test unlock capability.
 - **Xavier / development training:** only the 50 canonical development images and their labels, and only after the split/audit gate passes. No test images, test labels, or alternate annotations corresponding to test cases. Avoid copying `data/second_labels/` wholesale.
-- **Public Git:** code, de-identified scan IDs where permitted, split-generation algorithm, non-sensitive manifest/checksums, summary tables, and derived visuals allowed by source license. No raw scans, private patient metadata, private credentials, large checkpoints without rights review, or unpublished restricted labels.
+- **Public Git:** code, split-generation algorithm, tests on synthetic fixtures, summary tables and derived visuals allowed by source license. **No real case identifiers, split manifests, allowed-transfer manifests or restricted hashes** (D31, amending v1.2). No raw scans, private patient metadata, private credentials, large checkpoints without rights review, or unpublished restricted labels.
 
 Instruction files and Claude hooks are **not** a security boundary. Use operating-system accounts, restricted object-storage access and transfer manifests. Verify every transfer has exactly the allowed IDs.
 
@@ -101,7 +106,7 @@ Implement as a versioned, tested, deterministic pipeline with zero dependency on
 5. Clip body-foreground MRI intensities to per-volume 1st and 99th percentiles; normalize to [0,1]. Handle empty or uniform volumes explicitly.
 6. Crop around the body bounding box; pad in-plane dimensions to a multiple of 16 and z to 32 only when the chosen OctreeNCA hierarchy actually supports this. Validate stride/level shapes, padded-voxel loss masking and memory on Xavier. Never assume model layout from prostate filenames alone.
 7. Cache preprocessed **MRI, label, body mask, spacing, affine, transform history and validity mask** in derived storage; cache *static* inputs only. Recompute Hessian features after per-sample augmentation.
-8. Provide tested inverse transforms to the original patient image grid for final 3D patient-level metrics. Confirm label interpolation stays nearest-neighbor.
+8. Provide tested inverse transforms to the original patient image grid for final 3D patient-level metrics. Confirm label interpolation stays nearest-neighbor for ground-truth categorical labels. Predictions follow D28: probability maps are interpolated **linearly** back to the original acquisition grid before discretization; Arms A and B use a binary threshold on the original grid (default 0.5 unless development data justify otherwise); Arm D interpolates its class probability maps and takes the argmax on the original grid; nnU-Net is evaluated with the equivalent procedure after its actual export behaviour is verified, not assumed; the threshold and evaluation policy are frozen before final testing; ground-truth categorical labels continue to use nearest-neighbour interpolation.
 9. Create QC overlays for **every development scan**; Dr. Iyad approves the QC report before meaningful training.
 
 ## 5. Architecture, inputs and augmentation
@@ -169,7 +174,8 @@ Do not define 'epoch' as a fixed 200 batches without qualification. A fixed-step
 ### 7.1 Metrics
 
 - **Primary:** per-patient 3D Dice for jejunum-ileum, after mapping predictions to each patient's **original NIfTI grid**.
-- **Secondary:** HD95 in physical millimetres, with spacing-aware implementation and explicit empty-prediction handling; mean/median/SD/IQR/range and CIs across test cases.
+- **Secondary:** HD95 in physical millimetres on the original MRI grid: the maximum of the two directed 95th-percentile distances (D27; boundary-voxel surfaces are a proposed implementation detail). Empty cases: Dice 1 when both prediction and reference are empty, 0 when exactly one is; HD95 not computed when either is empty; failure counts reported separately and the evaluation denominator stated for every metric (D26); mean/median/SD/IQR/range and CIs across test cases.
+- **Evaluation policy (D28):** probability maps are interpolated **linearly** back to the original acquisition grid before discretization; Arms A and B use a binary threshold on the original grid (default 0.5 unless development data justify otherwise); Arm D interpolates its class probability maps and takes the argmax on the original grid; nnU-Net is evaluated with the equivalent procedure after its actual export behaviour is verified, not assumed; the threshold and evaluation policy are frozen before final testing; ground-truth categorical labels continue to use nearest-neighbour interpolation. The policy version is recorded in every run manifest and must match within an A/B pair.
 - **Mechanism:** for all arms, proportion and absolute count of predicted jejunum-ileum false-positive voxels located inside true lower-GI region; for Arm D, false-negative jejunum-ileum voxels assigned to predicted lower-GI class. Record denominators and do not compare non-equivalent definitions.
 - **Efficiency:** trainable parameters, checkpoint size, GPU peak allocation and system memory (important on shared-memory Xavier), wall-clock training and inference, hardware/power mode and software versions.
 - **Visual review:** best, typical, worst and clinically unusual cases; document failure modes, not just appealing overlays.
@@ -194,10 +200,16 @@ On the exploratory Selection30: mean Dice >=0.70 supports an HPC proposal; 0.60-
 - Verify exact NVIDIA ARM64 PyTorch compatibility and OctreeNCA upstream commit/license; propose a pinned environment in `requirements-xavier.txt` / separate lockfile. No automatic firmware updates, OS flashing, destructive package changes, power-mode changes or privileged installs in this step.
 - Stage exit evidence: `reports/stage_0.md` containing redacted diagnostic output, proposed installation commands, compatibility evidence, license status and Dr. Iyad's explicit authorization for any host changes.
 
-**Stage 1 - OctreeNCA reference reproduction**
+**Stage 1A - Xavier environment and CUDA validation** (D24, approved 26 Nov 2026 (20:16 UTC))
+
+- Account separation (D21) by the human administrator, separated-layout workspace verification (W2), then the core environment (D22) with a bounded CUDA smoke test and, after a passing core record, the scientific environment (D23). No agent device access, no power-mode changes, no long benchmarks.
+- Exit: `reports/stage_1a.md` with the redacted workspace check, environment records ending `result: pass`, and any deviations.
+
+**Stage 1B - OctreeNCA reference reproduction** (formerly Stage 1)
 
 - Under approved software and licensing terms, verify one forward/backward training step, memory, and a simple overfit control. Reproduce the published prostate experiment using `train_prostate2.py` if runtime and hardware permit, comparing to reported Dice ~0.8251 with a documented tolerance and protocol differences. If the full reproduction projects above 24 hours or is memory-infeasible, stop for scientific review, do not quietly substitute a different benchmark.
-- Exit: `reports/stage_1.md`, exact upstream commit, configurations, measured GPU memory/seconds per step and any replication gap.
+- Runs in the environment chosen under D18.
+- Exit: `reports/stage_1b.md`, exact upstream commit, configurations, measured GPU memory/seconds per step and any replication gap.
 
 **Stage 2 - Data integrity and pipeline**
 
@@ -230,7 +242,7 @@ On the exploratory Selection30: mean Dice >=0.70 supports an HPC proposal; 0.60-
 University of Nottingham (UoN) HPC access is **proposed, not confirmed**. The full matrix and compute budget require measured Xavier results, resource availability, and Dr. Iyad's separate sign-off. Minimum scientific requirements:
 
 1. **Mandatory n=40 A/B comparison** with >=3 matched NCA seeds under a predeclared evaluation policy; this is the primary methodological test even if Arm D was selected as exploratory winner.
-2. **Mandatory nnU-Net v2 baselines at n=20 and n=40**, on the identical canonical patient partitions and locked final test. Prefer >=3 seeds; any reduction must be specifically approved, justified and prominently disclosed. Configure nnU-Net so it cannot use test cases for auto-planning/validation, and override default folds with the fixed development split.
+2. **Mandatory nnU-Net v2 baselines at n=20 and n=40**, on the identical canonical patient partitions and locked final test. Prefer >=3 seeds; any reduction must be specifically approved, justified and prominently disclosed. Evaluate nnU-Net with the D28 procedure (probabilities interpolated to the original grid, then discretized), after verifying its actual export behaviour rather than assuming equivalence. Configure nnU-Net so it cannot use test cases for auto-planning/validation, and override default folds with the fixed development split.
 3. Supporting frozen-design n=20, n=30 and n=40 learning curve with >=3 NCA seeds. The n=30 nnU-Net point and additional Arm D runs are optional and separately cost-gated.
 4. Validate faithful preprocessing, size of input volumes, model-checkpoint selection using development data only, and reproducible run manifests.
 5. Freeze all tested checkpoints, seeds, script versions, postprocessing, endpoints and statistical analysis; have a data steward **unlock the 52-case test cohort once** for a prespecified final campaign. A campaign may contain all predeclared models, but the team must not use test feedback to retune.
@@ -325,4 +337,4 @@ data/                    # ignored; no MRI or test data in Git
 
 ---
 
-**Change control:** This v1.2 document reflects Dr. Iyad's approval of the methodological corrections described in the conversation. It is not evidence that the dataset, device, model or HPC environment has been independently verified. Deviations require an explicit decision-log entry and reviewer acknowledgment before they affect the primary experiment.
+**Change control:** This v1.2 document reflects Dr. Iyad's approval of the methodological corrections described in the conversation, with the amendments approved on 26 Nov 2026 (20:16 UTC) (D24 stage split; D26, D27, D29, D30 evaluation and split definitions; D31 private split artefacts) and on 26 Nov 2026 (21:53 UTC) (D19 synthetic parallel development; D28 evaluation policy) recorded in section 2 and `docs/DECISIONS.md`. It is not evidence that the dataset, device, model or HPC environment has been independently verified. Deviations require an explicit decision-log entry and reviewer acknowledgment before they affect the primary experiment.
