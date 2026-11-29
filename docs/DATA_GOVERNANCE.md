@@ -24,7 +24,9 @@ Because one person holds both the restricted data role and development administr
 
 **Stop conditions.** Before restricted audit access starts, the owner confirms that the dataset's licence and terms, and any institutional policy that applies, permit this access and processing, and that the separate restricted storage and access described above exist in practice. If dataset rights, institutional policy, patient identity or practical access isolation are unclear, stop and raise the specific unresolved issue with Dr. Iyad before continuing.
 
-## Independent duplicate audit
+## Independent duplicate audit (re-derivation of the reported findings)
+
+*Independent* here means the audit re-derives the reported duplicate findings from the data rather than trusting the earlier report; it does not mean an independent data custodian (see D32 above).
 
 The 25 Nov v1.1 source document reported 11 duplicate-image groups, 12 excluded file IDs, and 102 unique scans. These are preliminary external observations. Write a reproducible audit using original file digests plus decompressed-array comparison, affine and shape checks, and inspection of possible patient identity. Label disagreement must be reported as *annotation-version variability*. Do not describe it as an independently measured reader-to-reader ceiling.
 
