@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bowelnca"
+version = "0.1.0"
+description = "Jejunum-ileum NCA research code: synthetic-only development packages (D19)"
+readme = "README.md"
+requires-python = ">=3.8"
+# Runtime dependency of P1. Exact, hash-pinned versions for development and
+# CI are in env/dev/requirements-dev.lock.
+dependencies = ["numpy>=1.24,<3"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+minversion = "7.0"
+testpaths = ["tests/python"]
+pythonpath = ["src", "tests/python"]
+addopts = "-ra --strict-markers -p no:cacheprovider"
+xfail_strict = true
+filterwarnings = ["error"]

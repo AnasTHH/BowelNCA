@@ -1,0 +1,10 @@
+# CPU-only development and test dependencies for the D19 synthetic packages.
+# Runtime: numpy only (P1). Test-only: pytest, hypothesis.
+# numpy 1.24.4 matches the version pinned for the Xavier stack and supports
+# Python 3.8 to 3.11. Lock with:
+#   uv pip compile --universal --python-version 3.8 --generate-hashes \
+#     --exclude-newer 2026-11-01T00:00:00Z \
+#     env/dev/requirements-dev.in -o env/dev/requirements-dev.lock
+numpy==1.24.4
+pytest==8.3.5
+hypothesis==6.113.0
