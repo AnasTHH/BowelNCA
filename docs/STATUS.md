@@ -4,9 +4,9 @@ summary: Feature-augmented OctreeNCA for jejunum-ileum MRI segmentation (researc
 state: active
 health: yellow
 phase: Stage 1A (Xavier environment) plus D19 synthetic-only CPU development
-focus: D19 P1 (synthetic, CPU-only) awaits the owner's merge after integration verification; the D32 data-stewardship amendment is in documentation review.
+focus: D19 P2 (validated source-label mapping, synthetic-only, CPU-only) after P1 merged and verified; the D32 data-stewardship amendment is in documentation review.
 next:
-  - Merge D19 P1 (PR #6) after integration verification, then start P2 (issue #10)
+  - D19 P2 source-label mapping (issue #10): implement, review, owner merge
   - Human administrator completes Stage 1A and publishes the redacted reports/stage_1a.md
   - Settle the OctreeNCA licensing decision (D17) before Stage 1B
 blockers:
@@ -14,7 +14,7 @@ blockers:
 waiting_on: Anas (Stage 1A administration, license decision)
 target: 2026-12-16 OctreeNCA licensing decision deadline (D17)
 updated: 2026-11-29
-updated_by: Claude (D32 documentation amendment; Anas to confirm)
+updated_by: Claude (P1 merged and verified; D32 documentation amendment; Anas to confirm)
 ---
 
 ## Where we are
@@ -22,7 +22,8 @@ updated_by: Claude (D32 documentation amendment; Anas to confirm)
 Stage 0 was approved by the scientific lead on 2026-11-26, together with D24 (Stage 1 split into
 1A and 1B), D25 (delegated device administration) and the Q1 to Q6 evaluation decisions (D26 to
 D31). Security enforcement (gitleaks, hooks, publication allowlist, private-link checks) is merged.
-No model has been trained or validated, and this repository holds no MRI data, weights or results.
+D19 P1 (synthetic fixtures and canonical digest) merged on 2026-11-29 (PR #6, `3ca356c`); post-merge CI on main passed
+(run 46249692411). No model has been trained or validated, and this repository holds no MRI data, weights or results.
 Health is yellow only because the D17 licensing deadline gates Stage 1B. No separate data steward is
 needed for Stage 2: under D32 (owner-reported, 28 Nov 2026) the owner holds the restricted data role
 and the scientific lead approves the audit and split.
