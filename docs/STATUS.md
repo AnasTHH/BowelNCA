@@ -44,3 +44,8 @@ and the scientific lead approves the audit and split.
 - [`DEVELOPMENT_PLAN_v1.2.md`](DEVELOPMENT_PLAN_v1.2.md): authoritative specification
 - [`STAGE_GATES.md`](STAGE_GATES.md): stages and sign-off gates
 - [`DECISIONS.md`](DECISIONS.md): approvals and decisions log
+- [`SYNTHETIC_FIXTURES.md`](SYNTHETIC_FIXTURES.md), [`LABEL_MAPPING.md`](LABEL_MAPPING.md): D19 P1 and P2 package contracts
+
+## In review
+
+- D19 P2, validated source-label mapping (issue #10): synthetic-only, CPU-only; awaiting independent review and owner merge

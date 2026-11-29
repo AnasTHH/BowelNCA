@@ -21,6 +21,7 @@ This repository starter implements the **engineering contract and read-only Stag
 - A ready-to-paste Claude Code Stage 0 handoff.
 - A read-only Jetson inventory script and stage report template.
 - `src/bowelnca/synthetic.py` (D19 package P1): deterministic synthetic 3D phantoms, presets and a canonical content digest for CPU-only tests. Synthetic data only; see [`docs/SYNTHETIC_FIXTURES.md`](docs/SYNTHETIC_FIXTURES.md).
+- `src/bowelnca/labels.py` (D19 package P2): validated source-label mapping (binary Arms A/B and Arm D context classes) that fails closed on unexpected labels. No I/O; see [`docs/LABEL_MAPPING.md`](docs/LABEL_MAPPING.md).
 - A Git ignore policy (`.gitignore`) and a repository-policy CI workflow (`.github/workflows/research-contract.yml`) that runs ShellCheck, a no-data/no-secrets policy check and regression tests on GitHub-hosted runners. The tests catch known mistakes; they are not a security sandbox.
 
 ## Xavier status (Stage 0, 26 Nov 2026)
