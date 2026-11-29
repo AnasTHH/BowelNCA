@@ -252,6 +252,65 @@ def test_blocked_distance_search_matches_single_block(monkeypatch):
     assert np.array_equal(met.directed_distances(src, dst), whole)
 
 
+def scalar_directed(src, dst):
+    return [min(math.sqrt(sum((float(a[c]) - float(b[c])) ** 2 for c in range(3))) for b in dst) for a in src]
+
+
+@pytest.mark.parametrize("n,m,block", [(1, 1, 1), (1, 40, 5), (3, 40, 5), (40, 3, 5), (7, 13, 1),
+                                       (5, 5, 25), (5, 5, 1000), (2, 9, 4)])
+def test_tiles_cover_every_pair_once_within_the_block_limit(n, m, block):
+    seen = np.zeros((n, m), dtype=np.int64)
+    for r0, r1, c0, c1 in met._tiles(n, m, block):
+        assert 0 < (r1 - r0) * (c1 - c0) <= block
+        seen[r0:r1, c0:c1] += 1
+    assert np.all(seen == 1)
+
+
+@pytest.mark.parametrize("bad", [0, -1, 2.5, True])
+def test_invalid_block_size_rejected(bad):
+    with pytest.raises(met.MetricComputationError):
+        list(met._tiles(3, 3, bad))
+
+
+def test_destination_larger_than_block_is_tiled_and_exact(monkeypatch):
+    """Regression (review round 1): len(dst) > _BLOCK_ELEMENTS must stay within the block limit."""
+    src = RNG.random((3, 3)) * 20
+    dst = RNG.random((41, 3)) * 20
+    whole = met.directed_distances(src, dst)
+    monkeypatch.setattr(met, "_BLOCK_ELEMENTS", 5)
+    sizes = []
+    real_tiles = met._tiles
+
+    def recording_tiles(n, m, block):
+        for t in real_tiles(n, m, block):
+            sizes.append((t[1] - t[0]) * (t[3] - t[2]))
+            yield t
+
+    monkeypatch.setattr(met, "_tiles", recording_tiles)
+    tiled = met.directed_distances(src, dst)
+    assert sizes and max(sizes) <= 5 and sum(sizes) == 3 * 41
+    assert np.array_equal(tiled, whole)
+    assert tiled.tolist() == pytest.approx(scalar_directed(src, dst), abs=1e-12)
+    single = met.directed_distances(src[:1], dst)  # one source point, many destinations
+    assert single.tolist() == pytest.approx(scalar_directed(src[:1], dst), abs=1e-12)
+
+
+def test_hd95_with_tiny_tiles_matches_reference(monkeypatch):
+    monkeypatch.setattr(met, "_BLOCK_ELEMENTS", 3)
+    p = np.zeros(ANISO.shape, dtype=bool)
+    p[1, 1, 1] = True  # one boundary point against many
+    r = RNG.random(ANISO.shape) < 0.5
+    r[0, 0, 0] = True
+    h = met.hd95(p, r, ANISO)
+    value, status = ref.hd95(as_dict(p), as_dict(r), ANISO.shape, as_list(ANISO.affine))
+    assert status == h.status and h.value == pytest.approx(value, abs=1e-9)
+
+
+def test_asymmetric_pair_limit_raises():
+    with pytest.raises(met.MetricComputationError):
+        met.directed_distances(np.zeros((1, 3)), np.zeros((101, 3)), max_pairs=100)
+
+
 # --------------------------------------------------------------------------
 # 5. Per-case results and aggregation (D26 counts and denominators)
 # --------------------------------------------------------------------------

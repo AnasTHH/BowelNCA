@@ -46,7 +46,12 @@ HD95_CONVENTION = types.MappingProxyType({
 #: Default cap on boundary-point pairs for the exact brute-force search.
 DEFAULT_MAX_PAIRS = 250_000_000
 
-#: Maximum elements in one distance block (bounds memory to ~32 MB).
+#: Maximum elements in one distance tile. Tiles are two-dimensional
+#: (source rows x destination columns), so every tile array has at most this
+#: many float64 elements whatever the point counts. ``directed_distances``
+#: holds at most two tile-sized arrays at once (the running squared distance
+#: and one temporary), so its peak working memory is about
+#: ``2 * 8 * _BLOCK_ELEMENTS`` bytes (64 MB) plus the ``(n,)`` running minima.
 _BLOCK_ELEMENTS = 4_000_000
 
 HD95_COMPUTED = "computed"
@@ -127,12 +132,30 @@ def _world_points(mask, grid):
     return pts
 
 
+def _tiles(n, m, block_elements):
+    """Yield (row_start, row_stop, col_start, col_stop) tiles covering n x m.
+
+    Every tile has at most ``block_elements`` elements: columns are capped
+    at ``block_elements`` and rows at ``block_elements // columns``.
+    """
+    if isinstance(block_elements, bool) or not isinstance(block_elements, int) or block_elements < 1:
+        raise MetricComputationError("block size must be a positive integer")
+    cols = min(m, block_elements)
+    rows = max(1, block_elements // cols)
+    for r0 in range(0, n, rows):
+        for c0 in range(0, m, cols):
+            yield r0, min(r0 + rows, n), c0, min(c0 + cols, m)
+
+
 def directed_distances(src, dst, max_pairs=DEFAULT_MAX_PAIRS):
     """Distance (mm) from each point of ``src`` to its nearest point in ``dst``.
 
     ``src`` and ``dst`` are ``(n, 3)`` float64 world-mm arrays, both
-    non-empty. Exact brute force in blocks; raises
-    ``MetricComputationError`` if ``len(src) * len(dst)`` exceeds
+    non-empty. Exact brute force over two-dimensional tiles of at most
+    ``_BLOCK_ELEMENTS`` pairs, keeping a running minimum of the squared
+    distance per source point, so peak memory is bounded whatever the
+    point counts. Squared distances are summed as ``(dx^2 + dy^2) + dz^2``.
+    Raises ``MetricComputationError`` if ``len(src) * len(dst)`` exceeds
     ``max_pairs`` rather than running for an unbounded time.
     """
     n, m = src.shape[0], dst.shape[0]
@@ -142,14 +165,22 @@ def directed_distances(src, dst, max_pairs=DEFAULT_MAX_PAIRS):
         raise MetricComputationError(
             "exact HD95 would compare %d x %d boundary points (> max_pairs=%d); a faster "
             "validated method needs a separately approved dependency" % (n, m, max_pairs))
-    rows = max(1, _BLOCK_ELEMENTS // m)
-    out = np.empty(n, dtype=np.float64)
-    for start in range(0, n, rows):
-        s = src[start:start + rows]
-        d2 = (s[:, None, 0] - dst[None, :, 0]) ** 2
-        d2 = d2 + (s[:, None, 1] - dst[None, :, 1]) ** 2
-        d2 = d2 + (s[:, None, 2] - dst[None, :, 2]) ** 2
-        out[start:start + rows] = np.sqrt(np.min(d2, axis=1))
+    best = np.full(n, np.inf, dtype=np.float64)
+    for r0, r1, c0, c1 in _tiles(n, m, _BLOCK_ELEMENTS):
+        s = src[r0:r1]
+        d = dst[c0:c1]
+        d2 = np.subtract(s[:, None, 0], d[None, :, 0])
+        np.square(d2, out=d2)
+        tmp = np.subtract(s[:, None, 1], d[None, :, 1])
+        np.square(tmp, out=tmp)
+        np.add(d2, tmp, out=d2)
+        np.subtract(s[:, None, 2], d[None, :, 2], out=tmp)
+        np.square(tmp, out=tmp)
+        np.add(d2, tmp, out=d2)
+        del tmp
+        np.minimum(best[r0:r1], np.min(d2, axis=1), out=best[r0:r1])
+        del d2
+    out = np.sqrt(best)
     if not np.all(np.isfinite(out)):
         raise MetricComputationError("non-finite distance")
     return out

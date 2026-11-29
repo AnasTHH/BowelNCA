@@ -83,7 +83,7 @@ This differs from two common alternatives, and the tests pin the difference:
 
 `HD95_CONVENTION` exposes the full convention, including its status, and every summary carries it.
 
-**Exact search and its limit.** The nearest-distance search is exact brute force in bounded blocks, valid for any affine. It costs O(N·M) in the boundary-voxel counts. If `N·M > max_pairs` (default 2.5e8) it raises `MetricComputationError` rather than running for an unbounded time. A faster method, for example with SciPy, would need a separately approved dependency and must be validated against this implementation.
+**Exact search and its limits.** The nearest-distance search is exact brute force, valid for any affine. It runs over two-dimensional tiles (source rows × destination columns) of at most 4,000,000 pairs each and keeps a running minimum per source point, so peak working memory is bounded (about 64 MB for two tile-sized float64 arrays, plus one value per source point) however asymmetric the point counts are. It costs O(N·M) time in the boundary-voxel counts. If `N·M > max_pairs` (default 2.5e8) it raises `MetricComputationError` rather than running for an unbounded time. A faster method, for example with SciPy, would need a separately approved dependency and must be validated against this implementation.
 
 ### 4.3 Per-case results and aggregation
 
