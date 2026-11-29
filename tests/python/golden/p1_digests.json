@@ -1,0 +1,21 @@
+{
+  "digests": {
+    "all_source_labels": "d5c2fcef604e729c3e22b1e78fc2b87182584ccd662117102f9c3f32e1956d1e",
+    "all_source_labels.labels": "0b0855261e284b97ca03127e77f58713ca9ca8fa25df0c9bd9003668ec73e376",
+    "coronal_anisotropic": "9851b7fcde9e296249657842b2e0e80ceab42e3c2d51388f70ce2b5ea7429ac2",
+    "coronal_anisotropic.labels": "810d9fe34b0bd9e993f85a4c51b01649e1854a731bbe056bd373520741614943",
+    "empty_target": "d6ce241d40ccbcfc537fa11131de0e4e0629d24b7977899f8cde03de50fc5ba1",
+    "empty_target.labels": "567faaa1296ed632de0a134af0e85beccab3dd9f7f46d5b1fbc27607be7cab73",
+    "nan_voxel": "b21e7ccc8ac27632a3249a8a8522f5d479a00dfca9aed0e4c16b1929d70f34d5",
+    "nan_voxel.labels": "a314e583b8dcc3fa300460c3c5d783d785ff35b70ae255139ecf16facac60a44",
+    "tube_blob_ras": "5f614729493bd34d7fa7bdc59299042432b3669a496ca90e21d46355da7b3ec8",
+    "tube_blob_ras.labels": "249ecc5b0d3c1acaefc1b163997ccceb89b74bb940ca3c8195d5c1f8fdd5f650",
+    "unexpected_label": "2f548770fb237957660e60123e8acb3cd655dad713e2790f2061a1b74ca56776",
+    "unexpected_label.labels": "bb5ec7408d4c6b4ff0cea79e5604156c6da2ac18e04861ce332c364b7da82819",
+    "uniform_image": "cc2c5d455d015176b635d2b1ca6a8e9ce520232a93aa37d5a7760fd79b8cca5e",
+    "uniform_image.labels": "602f161e5d4da75bfcefae716f44b31c10dc3157fbeba86d0dcf594268bae849"
+  },
+  "generator": "bowelnca.synthetic/1.0.0; bowelnca-digest-v1; presets at seed 0",
+  "schema_version": 1,
+  "synthetic": true
+}
