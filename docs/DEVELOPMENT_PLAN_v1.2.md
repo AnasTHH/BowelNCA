@@ -3,7 +3,7 @@
 
 **Date:** 25 November 2026  
 **Scientific lead and approving reviewer:** Dr. Iyad Naim  
-**Engineering lead:** To be assigned  
+**Engineering lead:** Anas, project owner (assigned with the restricted data role by D32, reported 28 Nov 2026; originally "to be assigned")  
 **Research target:** Jejunum-ileum, source label 3 only (small intestine excluding duodenum)  
 **Status:** Scientific methodological amendments approved by Dr. Iyad; implementation has not been verified. Stage 0 is the first execution task.  
 **Supersedes:** Development Plan v1.1 for implementation; updates the architecture and operations portions of Research Blueprint v1.1.  
@@ -41,6 +41,7 @@ Build, assess, and document a lightweight **3D OctreeNCA** segmentation approach
 | Private split artefacts (D31, approved 26 Nov 2026 (20:16 UTC)) | Real identifiers, the split manifest and its sidecar, the allowed-transfer manifest and restricted hashes stay in private research storage; never in the public repository | The repository is public (D16) |
 | Evaluation policy (D28, approved with amendment 26 Nov 2026 (21:53 UTC)) | Probabilities interpolated linearly to the original acquisition grid, then discretized there (threshold for A/B, argmax for D); the same procedure for nnU-Net after verifying its export; policy frozen before final testing; reference labels nearest-neighbour | Avoids discretizing on the resampled model grid and keeps all arms and baselines on one evaluation path |
 | Synthetic parallel development (D19, approved 26 Nov 2026 (21:53 UTC)) | Backbone-independent packages P1, P2, P4, P7, P8 built and tested on synthetic data, CPU only, before Stage 1 closes | Uses the license wait; no real data, upstream code, GPU or paid compute |
+| Data-stewardship roles (D32, approved by Dr. Iyad as reported by the project owner on 28 Nov 2026) | No separate data steward. The project owner implements the audit, patient-level split, private manifests and access controls and executes only authorized transfers and the final-test unlock; Dr. Iyad reviews and approves the audit and split and authorizes the unlock after the freeze. Not described as independent stewardship; all isolation controls unchanged | Assigns accountability to the existing collaborators; isolation rests on storage, access and transfer controls plus scientific review |
 | Evaluation definitions (D26, D27, D29, D30, approved 26 Nov 2026 (20:16 UTC)) | Empty-case rules with failure counts and denominators, HD95 definition, spacing stratification principles and Selection30 composition, as recorded in `docs/DECISIONS.md` (boundary-voxel surfaces and the stratification parameters are proposed details, not yet approved). Threshold/inverse-mapping order fixed by D28 (approved with amendment, 26 Nov 2026 (21:53 UTC)) | Fixed before any comparison |
 
 ## 3. Dataset, anatomy, and source-of-truth rules
@@ -89,7 +90,7 @@ If eligibility count differs from 102, patient identity is ambiguous, or duplica
 
 ### 3.4 Security and data access tiers
 
-- **Restricted data steward environment (local secured machine or institutional storage):** source data, all masks, alternate annotations, duplicate audit, full split, and later approved final evaluation. Only an authorized human/data-steward process holds the test unlock capability.
+- **Restricted data environment (local secured machine or institutional storage), operated by the project owner in the restricted data role (D32):** source data, all masks, alternate annotations, duplicate audit, full split, and later approved final evaluation. Only the project owner, acting in that role and only after Dr. Iyad's authorization following the freeze (D10), holds the test unlock capability. Restricted audit access and model-development access stay separate (`docs/DATA_GOVERNANCE.md`, Roles and access separation).
 - **Xavier / development training:** only the 50 canonical development images and their labels, and only after the split/audit gate passes. No test images, test labels, or alternate annotations corresponding to test cases. Avoid copying `data/second_labels/` wholesale.
 - **Public Git:** code, split-generation algorithm, tests on synthetic fixtures, summary tables and derived visuals allowed by source license. **No real case identifiers, split manifests, allowed-transfer manifests or restricted hashes** (D31, amending v1.2). No raw scans, private patient metadata, private credentials, large checkpoints without rights review, or unpublished restricted labels.
 
@@ -213,7 +214,7 @@ On the exploratory Selection30: mean Dice >=0.70 supports an HPC proposal; 0.60-
 
 **Stage 2 - Data integrity and pipeline**
 
-- A restricted data steward independently validates the reported duplicates and patient grouping, generates the conditional split, isolates test/alternate labels, transfers only the 50 allowed development cases, and records transfer checksums. Run orientation/spacing, label-map, mask, inverse-transform, preprocessing and Hessian parity tests; Dr. Iyad inspects all development scan overlays.
+- The project owner, acting in the restricted data role (D32), validates the reported duplicates and patient grouping with a reproducible audit, generates the conditional split, isolates test/alternate labels, transfers only the 50 allowed development cases, and records transfer checksums. Dr. Iyad reviews and approves the audit and the split before any transfer; because no separate steward is appointed, that review is the independent check. Run orientation/spacing, label-map, mask, inverse-transform, preprocessing and Hessian parity tests; Dr. Iyad inspects all development scan overlays.
 - Exit: approved `reports/duplicate_audit.md`, `splits.json`, SHA-256 sidecar, allowed-transfer manifest, audit tests and `reports/stage_2.md`. If duplicates don't match the report, stop for amendment.
 
 **Stage 3 - Xavier representative benchmark**
@@ -245,7 +246,7 @@ University of Nottingham (UoN) HPC access is **proposed, not confirmed**. The fu
 2. **Mandatory nnU-Net v2 baselines at n=20 and n=40**, on the identical canonical patient partitions and locked final test. Prefer >=3 seeds; any reduction must be specifically approved, justified and prominently disclosed. Evaluate nnU-Net with the D28 procedure (probabilities interpolated to the original grid, then discretized), after verifying its actual export behaviour rather than assuming equivalence. Configure nnU-Net so it cannot use test cases for auto-planning/validation, and override default folds with the fixed development split.
 3. Supporting frozen-design n=20, n=30 and n=40 learning curve with >=3 NCA seeds. The n=30 nnU-Net point and additional Arm D runs are optional and separately cost-gated.
 4. Validate faithful preprocessing, size of input volumes, model-checkpoint selection using development data only, and reproducible run manifests.
-5. Freeze all tested checkpoints, seeds, script versions, postprocessing, endpoints and statistical analysis; have a data steward **unlock the 52-case test cohort once** for a prespecified final campaign. A campaign may contain all predeclared models, but the team must not use test feedback to retune.
+5. Freeze all tested checkpoints, seeds, script versions, postprocessing, endpoints and statistical analysis; have the project owner, acting in the restricted data role after Dr. Iyad's authorization (D10, D32), **unlock the 52-case test cohort once** for a prespecified final campaign, with an auditable unlock record. A campaign may contain all predeclared models, but the team must not use test feedback to retune.
 6. Report per-case, per-seed Dice and HD95, paired bootstrap intervals, failure modes, resource use, limitations and any deviations. If a fatal bug requires rerunning testing, disclose the compromised holdout status and document the protocol amendment.
 
 ## 10. Budget and compute policy
@@ -337,4 +338,4 @@ data/                    # ignored; no MRI or test data in Git
 
 ---
 
-**Change control:** This v1.2 document reflects Dr. Iyad's approval of the methodological corrections described in the conversation, with the amendments approved on 26 Nov 2026 (20:16 UTC) (D24 stage split; D26, D27, D29, D30 evaluation and split definitions; D31 private split artefacts) and on 26 Nov 2026 (21:53 UTC) (D19 synthetic parallel development; D28 evaluation policy) recorded in section 2 and `docs/DECISIONS.md`. It is not evidence that the dataset, device, model or HPC environment has been independently verified. Deviations require an explicit decision-log entry and reviewer acknowledgment before they affect the primary experiment.
+**Change control:** This v1.2 document reflects Dr. Iyad's approval of the methodological corrections described in the conversation, with the amendments approved on 26 Nov 2026 (20:16 UTC) (D24 stage split; D26, D27, D29, D30 evaluation and split definitions; D31 private split artefacts) and on 26 Nov 2026 (21:53 UTC) (D19 synthetic parallel development; D28 evaluation policy), and the data-stewardship role assignment reported by the project owner on 28 Nov 2026 (D32), recorded in section 2 and `docs/DECISIONS.md`. It is not evidence that the dataset, device, model or HPC environment has been independently verified. Deviations require an explicit decision-log entry and reviewer acknowledgment before they affect the primary experiment.
