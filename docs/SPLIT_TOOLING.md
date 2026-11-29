@@ -124,7 +124,7 @@ These defaults are provisional synthetic choices, not an approval of D29.
 ### Strict validation (`validate_split_manifest`), layer by layer
 
 1. **Size and sidecar:** at most 4 MiB; exact sidecar format; digest match.
-2. **Canonical JSON:** ASCII; duplicate keys, floats, NaN and Infinity rejected; the bytes must equal their own canonical re-serialization.
+2. **Canonical JSON:** ASCII; nesting deeper than 8 levels (counted outside strings, before parsing) and integer tokens longer than 10 digits are rejected, so no `RecursionError` or huge-integer conversion escapes; duplicate keys, floats, NaN and Infinity are rejected; the bytes must equal their own canonical re-serialization.
 3. **Schema:** exact keys at every level, exact types (`bool` is never an `int`), supported versions, seed 42, fixed notes.
 4. **Audit digest:** recomputed from the embedded dataset fields and records; must equal `audit_digest_sha256`.
 5. **Audit invariants:** the embedded records are re-validated with every section 1 rule, independent of the allocator.
@@ -141,13 +141,14 @@ read_split_manifest(parent, name) -> SplitResult
 ```
 
 **Publishing:**
-1. Refuse unless `parent` is an existing real directory (not a symlink) outside any Git work tree (no `.git` in it or any ancestor), and `name` matches the identifier grammar. Refuse with `ManifestExistsError` if `parent/name` exists in any form, including a dangling symlink.
+1. Refuse unless `parent` is a normalized path (`os.path.normpath(parent) == parent`: no trailing slash, no empty, `.` or `..` component, so a symlinked final component cannot be resolved through an equivalent spelling such as `link/` or `link/.`), names an existing real directory (its final component is not a symlink; ancestor directories are trusted local directories) outside any Git work tree (no `.git` in it or any ancestor), and `name` matches the identifier grammar. Refuse with `ManifestExistsError` if `parent/name` exists in any form, including a dangling symlink.
 2. Validate the manifest pair fully before writing.
 3. Create a private staging directory `tempfile.mkdtemp(prefix=".splits-staging-", dir=parent)` (mode 0700). Write both files with `O_CREAT|O_EXCL|O_NOFOLLOW`, mode 0600, fsync each, then fsync the staging directory.
 4. Commit with one `os.symlink(<staging basename>, parent/name)`. It fails with `EEXIST` if the name exists, so it never overwrites. Then fsync `parent`.
-5. On any failure before or at the commit (including losing a race), remove only this call's own files and staging directory, then raise `ManifestExistsError` or `ManifestWriteError`. If only the final parent fsync fails, the complete pair is already visible and `ManifestWriteError` says durability is unconfirmed.
+5. On any failure before the commit, remove only this call's own files and staging directory, then raise `ManifestWriteError` (interrupts such as `KeyboardInterrupt` are re-raised after cleanup).
+6. At the commit, the outcome is decided by what `parent/name` points at afterwards, not by the exception. If it points at this call's staging directory, the pair is published and is **never removed**: an `OSError` becomes `ManifestWriteError` saying the pair is published, and an interrupt is re-raised. If it does not (another writer won, or the symlink was never created), only this call's staging directory is removed and `ManifestExistsError` or `ManifestWriteError` is raised. If the state cannot be read, the staging directory is kept as an inert orphan and `ManifestWriteError` reports an unknown outcome. If only the final parent fsync fails, the complete pair is already visible and `ManifestWriteError` says durability is unconfirmed.
 
-**Reading:** `parent` is opened with `O_DIRECTORY|O_NOFOLLOW`; all later lookups are relative to directory file descriptors. `name` must be a symlink whose target is a single sibling component `.splits-staging-[A-Za-z0-9_]+` (no `/`, `..` or absolute path). The target is opened with `O_NOFOLLOW` and must hold exactly the two files, each opened `O_NOFOLLOW|O_NONBLOCK`, a regular file, and within its size bound. Then full strict validation runs. A missing name, plain directory, lone file, extra file, escaping or symlinked target, non-regular file or oversize file fails closed with `ManifestNotReadyError` or `ManifestValidationError`.
+**Reading:** `parent` must pass the same normalized-path rule and is opened with `O_DIRECTORY|O_NOFOLLOW`; all later lookups are relative to directory file descriptors. `name` must be a symlink whose target is a single sibling component `.splits-staging-[A-Za-z0-9_]+` (no `/`, `..` or absolute path). The target is opened with `O_NOFOLLOW` and must hold exactly the two files, each opened `O_NOFOLLOW|O_NONBLOCK`, a regular file, and within its size bound. Then full strict validation runs. A missing name, plain directory, lone file, extra file, escaping or symlinked target, non-regular file or oversize file fails closed with `ManifestNotReadyError` or `ManifestValidationError`.
 
 **Crash behaviour:** a crash before the commit leaves only an unreferenced staging directory, which readers never see. A crash after it leaves a complete pair. P7 never removes other runs' staging directories; cleaning them up is a manual operator step after inspection.
 
@@ -163,7 +164,9 @@ read_split_manifest(parent, name) -> SplitResult
 - **Determinism:** shuffled inputs and repeated runs give byte-identical manifests, and a pinned manifest digest must match on all four CI platforms.
 - **Fail-closed inputs:** 0, 101, 103 and 114 canonical; malformed or duplicate IDs; float or out-of-range spacing; unknown and repeated patients; unresolved, zero-canonical and two-canonical groups; cross-patient, unknown-patient and three-member identity conflicts (also through P1 duplicate groups); bad alias pointers; `audit_verified` not `True`; a `bool` or non-42 seed; policy bounds.
 - **Tampering:** every semantic tamper is re-signed with a recomputed sidecar (and, where stated, a recomputed audit digest) so that only the intended layer can catch it, through to a consistent swap that only the replay detects. Strict JSON and sidecar format cases, a one-byte flip and the size bound are covered too.
-- **Publication:** concurrent writers (exactly one wins, losers leave nothing), a lost symlink race, injected write, fsync and commit failures, stale and orphan states, untrusted symlink targets, a symlinked parent, Git-tree refusal, bad names and post-publication modification.
+- **Immutability:** `SplitResult` strata rows hold tuples, and `manifest_object()` returns fresh lists and dicts, so mutating an export never changes the result, its bytes or its digest.
+- **Strict parsing bounds:** re-signed manifests with 50,000-level and 9-level nesting and with 11-digit and 5,000-digit integers fail with `ManifestValidationError`.
+- **Publication:** concurrent writers (exactly one wins, losers leave nothing), a lost symlink race, an interrupt or error after the symlink exists (the published pair survives and validates), an interrupt after losing a race, an unknown commit outcome, injected write, fsync and commit failures, equivalent spellings of a symlinked or unnormalized parent on writer and reader, stale and orphan states, untrusted symlink targets, a symlinked parent, Git-tree refusal, bad names and post-publication modification.
 
 CI runs these tests on `ubuntu-24.04` and `ubuntu-24.04-arm` with Python 3.8 and 3.10. P1 golden digests, P2 mappings and P4 results are unchanged.
 

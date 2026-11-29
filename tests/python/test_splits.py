@@ -153,7 +153,7 @@ def test_extreme_imbalance_pools_into_undersized_other():
     assert set(rows) == {"ip1.25x1.25", "other"}
     other = rows["other"]
     assert other["n"] == 2 and other["pooled"] and other["below_min_size"]
-    assert other["source_strata"] == ["ip0.90x0.90", "ip1.40x1.40"]
+    assert other["source_strata"] == ("ip0.90x0.90", "ip1.40x1.40")
     assert other["test52"] + other["development50"] == 2
 
 
@@ -1051,3 +1051,154 @@ def test_reference_is_independent():
         elif isinstance(node, ast.ImportFrom):
             imported.add(node.module.split(".")[0])
     assert imported <= {"hashlib", "decimal"}
+
+
+# --------------------------------------------------------------------------
+# Code review round 1 regressions
+# --------------------------------------------------------------------------
+
+def test_result_strata_deeply_immutable():
+    r = S.make_splits(p1_audit(7))
+    before = r.manifest_bytes()
+    with pytest.raises((AttributeError, TypeError)):
+        r.strata[0]["source_strata"].append("unexpected")
+    assert isinstance(r.strata[0]["source_strata"], tuple)
+    assert r.manifest_bytes() == before
+
+
+def test_manifest_object_export_is_a_fresh_copy():
+    r = S.make_splits(audit(with_aliases(cohort(DEFAULT_MIX))))
+    before, side = r.manifest_bytes(), r.sidecar_bytes()
+    obj = r.manifest_object()
+    obj["strata"][0]["source_strata"].append("unexpected")
+    obj["strata"][0]["n"] = -1
+    obj["partitions"]["test52"].append("x")
+    obj["records"][0]["in_plane_spacing_mm"].append("9")
+    obj["dataset"]["version"] = "changed"
+    obj["notes"]["selection30"] = "changed"
+    obj["stratum_policy"]["status"] = "changed"
+    assert r.manifest_bytes() == before and r.sidecar_bytes() == side
+    assert hashlib.sha256(S.make_splits(p1_audit(7)).manifest_bytes()).hexdigest() == \
+        PINNED_P1_SEED7_MANIFEST_SHA256
+    assert S.validate_split_manifest(before, side).manifest_bytes() == before
+
+
+def _commit_then(exc):
+    real = ORIG["_symlink"]
+
+    def commit(src, dst):
+        real(src, dst)   # the symlink really exists ...
+        raise exc        # ... and then the call is interrupted
+    return commit
+
+
+def test_interrupt_after_commit_keeps_published_pair(tmp_path, result, monkeypatch):
+    monkeypatch.setattr(S, "_symlink", _commit_then(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        S.publish_split_manifest(str(tmp_path), "run1", result)
+    monkeypatch.setattr(S, "_symlink", ORIG["_symlink"])
+    assert S.read_split_manifest(str(tmp_path), "run1").manifest_bytes() == \
+        result.manifest_bytes()
+
+
+def test_error_after_commit_reports_published(tmp_path, result, monkeypatch):
+    monkeypatch.setattr(S, "_symlink", _commit_then(OSError(errno.EIO, "injected")))
+    with pytest.raises(S.ManifestWriteError, match="published"):
+        S.publish_split_manifest(str(tmp_path), "run1", result)
+    monkeypatch.setattr(S, "_symlink", ORIG["_symlink"])
+    S.read_split_manifest(str(tmp_path), "run1")
+
+
+def test_interrupt_before_commit_cleans_up(tmp_path, result, monkeypatch):
+    def interrupted(src, dst):
+        raise KeyboardInterrupt()
+    monkeypatch.setattr(S, "_symlink", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        S.publish_split_manifest(str(tmp_path), "run1", result)
+    assert _listing(tmp_path) == []
+
+
+@pytest.mark.parametrize("spelling", ["link/", "link//", "link/.", "link/./", "./link",
+                                      "real/../link", "link/../link"])
+def test_symlinked_parent_equivalent_spellings_refused(tmp_path, result, spelling, monkeypatch):
+    (tmp_path / "real").mkdir()
+    os.symlink("real", str(tmp_path / "link"))
+    monkeypatch.chdir(str(tmp_path))
+    with pytest.raises(S.ManifestWriteError):
+        S.publish_split_manifest(spelling, "run1", result)
+    assert _listing(tmp_path / "real") == []
+    S.publish_split_manifest("real", "run1", result)
+    with pytest.raises(S.ManifestNotReadyError):
+        S.read_split_manifest(spelling, "run1")
+
+
+@pytest.mark.parametrize("spelling", ["real/", "real/.", "./real", "real/../real", ""])
+def test_non_normalized_parent_refused(tmp_path, result, spelling, monkeypatch):
+    (tmp_path / "real").mkdir()
+    monkeypatch.chdir(str(tmp_path))
+    with pytest.raises(S.ManifestWriteError):
+        S.publish_split_manifest(spelling, "run1", result)
+    assert _listing(tmp_path / "real") == []
+    S.publish_split_manifest("real", "run1", result)
+    with pytest.raises(S.ManifestNotReadyError):
+        S.read_split_manifest(spelling, "run1")
+    S.read_split_manifest("real", "run1")
+    S.read_split_manifest(str(tmp_path / "real"), "run1")
+
+
+@pytest.mark.parametrize("payload", [
+    "[" * 50000 + "]" * 50000,
+    "[" * 9 + "]" * 9,
+    "{\"a\":" * 9 + "1" + "}" * 9,
+], ids=["very_deep", "depth_9_array", "depth_9_object"])
+def test_excessive_nesting_rejected(good, payload):
+    text = good[0].decode("ascii").replace('"seed":42', '"seed":42,"x":' + payload, 1)
+    mb, sb = _raw_resign(text)
+    with pytest.raises(S.ManifestValidationError, match="not canonical JSON"):
+        S.validate_split_manifest(mb, sb)
+
+
+def test_brackets_inside_strings_do_not_count(good):
+    obj = _obj(good)
+    obj["dataset"]["version"] = "[" * 20   # invalid identifier, but depth is fine
+    mb, sb = resign(obj)
+    with pytest.raises(S.ManifestValidationError, match="audit digest|audit invariant"):
+        S.validate_split_manifest(mb, sb)
+
+
+@pytest.mark.parametrize("token", ["12345678901", "-12345678901", "9" * 5000],
+                         ids=["11_digits", "negative_11_digits", "5000_digits"])
+def test_oversized_integer_tokens_rejected(good, token):
+    text = good[0].decode("ascii").replace('"seed":42', '"seed":' + token, 1)
+    mb, sb = _raw_resign(text)
+    with pytest.raises(S.ManifestValidationError, match="not canonical JSON: integer"):
+        S.validate_split_manifest(mb, sb)
+
+
+def test_ten_digit_integer_reaches_schema(good):
+    text = good[0].decode("ascii").replace('"seed":42', '"seed":1234567890', 1)
+    mb, sb = _raw_resign(text)
+    with pytest.raises(S.ManifestValidationError, match="schema"):
+        S.validate_split_manifest(mb, sb)
+
+
+def test_interrupt_after_losing_race_removes_only_own_staging(tmp_path, result, monkeypatch):
+    def lost_then_interrupted(src, dst):
+        os.symlink(".splits-staging-winner", dst)   # another writer committed first
+        raise KeyboardInterrupt()
+    monkeypatch.setattr(S, "_symlink", lost_then_interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        S.publish_split_manifest(str(tmp_path), "run1", result)
+    assert _listing(tmp_path) == ["run1"]
+    assert os.readlink(str(tmp_path / "run1")) == ".splits-staging-winner"
+
+
+def test_unknown_commit_outcome_keeps_staging(tmp_path, result, monkeypatch):
+    def failed(src, dst):
+        raise OSError(errno.EIO, "injected")
+    monkeypatch.setattr(S, "_symlink", failed)
+    monkeypatch.setattr(S, "_commit_state", lambda final, base: "unknown")
+    with pytest.raises(S.ManifestWriteError, match="outcome unknown"):
+        S.publish_split_manifest(str(tmp_path), "run1", result)
+    names = _listing(tmp_path)
+    assert len(names) == 1 and names[0].startswith(S.STAGING_PREFIX)   # inert orphan

@@ -74,6 +74,10 @@ _HEX64_RE = re.compile(r"[0-9a-f]{64}\Z")
 _STAGING_RE = re.compile(re.escape(STAGING_PREFIX) + r"[A-Za-z0-9_]+\Z")
 _SIDECAR_RE = re.compile(rb"([0-9a-f]{64})  " + re.escape(MANIFEST_NAME.encode("ascii")) + rb"\n\Z")
 _P1_SPACING_RE = re.compile(r"([0-9]{1,3}\.[0-9]{2})x([0-9]{1,3}\.[0-9]{2})x([0-9]{1,3}\.[0-9]{2})\Z")
+_JSON_STRING_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
+_JSON_BRACKET_RE = re.compile(r"[\[\]{}]")
+MAX_JSON_DEPTH = 8
+MAX_JSON_INT_DIGITS = 10
 _SPACING_MIN = decimal.Decimal("0.05")
 _SPACING_MAX = decimal.Decimal("50")
 _ROUNDING_MIN = decimal.Decimal("0.001")
@@ -520,7 +524,8 @@ class SplitResult:
             "stratum_policy": self.policy.as_json(),
             "records": records,
             "partitions": {k: list(v) for k, v in self.partitions.items()},
-            "strata": [dict(row) for row in self.strata],
+            "strata": [{k: (list(v) if type(v) is tuple else v) for k, v in row.items()}
+                       for row in self.strata],
             "ordering": ORDERING_NOTE,
             "notes": dict(NOTES),
         }
@@ -542,7 +547,7 @@ def _strata_table(strata, sources, parts, policy):
         members = {c for c, v in strata.items() if v == s}
         row = {"stratum": s, "n": len(members), "pooled": s == policy.pooled_name,
                "below_min_size": len(members) < policy.min_stratum_size,
-               "source_strata": list(sources[s])}
+               "source_strata": tuple(sources[s])}
         for name in PARTITION_NAMES:
             row[name] = len(members & set(parts[name]))
         rows.append(types.MappingProxyType(row))
@@ -580,6 +585,30 @@ def _reject_float(text):
     raise ManifestValidationError("not canonical JSON: float %s is not allowed" % text)
 
 
+def _reject_long_int(text):
+    if len(text.lstrip("-")) > MAX_JSON_INT_DIGITS:
+        raise ManifestValidationError("not canonical JSON: integer token longer than %d digits"
+                                      % MAX_JSON_INT_DIGITS)
+    return int(text)
+
+
+def _check_depth(text):
+    """Reject nesting deeper than MAX_JSON_DEPTH before json.loads recurses.
+
+    Strings are removed first, so brackets inside them do not count. Malformed
+    text is left for json.loads to reject.
+    """
+    depth = 0
+    for ch in _JSON_BRACKET_RE.findall(_JSON_STRING_RE.sub("", text)):
+        if ch in "[{":
+            depth += 1
+            if depth > MAX_JSON_DEPTH:
+                raise ManifestValidationError("not canonical JSON: nesting deeper than %d"
+                                              % MAX_JSON_DEPTH)
+        else:
+            depth -= 1
+
+
 def _no_duplicates(pairs):
     out = {}
     for k, v in pairs:
@@ -594,16 +623,17 @@ def _strict_parse(data):
         text = data.decode("ascii")
     except UnicodeDecodeError:
         raise ManifestValidationError("not canonical JSON: manifest is not ASCII")
+    _check_depth(text)
     try:
         obj = json.loads(text, object_pairs_hook=_no_duplicates, parse_float=_reject_float,
-                         parse_constant=_reject_constant)
+                         parse_int=_reject_long_int, parse_constant=_reject_constant)
     except ManifestValidationError:
         raise
-    except ValueError as exc:
-        raise ManifestValidationError("not canonical JSON: %s" % exc)
+    except (ValueError, RecursionError) as exc:
+        raise ManifestValidationError("not canonical JSON: %s" % type(exc).__name__)
     try:
         again = canonical_json_bytes(obj)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         raise ManifestValidationError("not canonical JSON: %s" % exc)
     if again != data:
         raise ManifestValidationError("not canonical JSON: bytes differ from canonical form")
@@ -832,9 +862,25 @@ def _inside_git_tree(path):
         cur = parent
 
 
+def _normalized_parent(parent):
+    """True when parent is a str path in normal form.
+
+    A trailing slash, an empty, '.' or '..' component would let a symlinked
+    final component resolve as a directory, so such spellings are refused
+    rather than normalized. Only the final component is checked for being a
+    symlink; ancestor directories are trusted (local temp directories).
+    """
+    return type(parent) is str and parent != "" and os.path.normpath(parent) == parent and \
+        ".." not in parent.split("/") and (parent == "/" or parent.split("/")[-1] not in
+                                          ("", ".", ".."))
+
+
 def _check_destination(parent, name):
     if type(parent) is not str or type(name) is not str:
         raise ManifestWriteError("parent and name must be str paths")
+    if not _normalized_parent(parent):
+        raise ManifestWriteError("parent must be a normalized path (no trailing slash, '.' or "
+                                 "'..' components)")
     if not _ID_RE.match(name):
         raise ManifestWriteError("name must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}")
     try:
@@ -889,31 +935,63 @@ def publish_split_manifest(parent, name, result):
     validate_split_manifest(manifest, sidecar)
 
     staging = tempfile.mkdtemp(prefix=STAGING_PREFIX, dir=parent)
+    base = os.path.basename(staging)
     created = []
-    try:
-        for fname, data in ((MANIFEST_NAME, manifest), (SIDECAR_NAME, sidecar)):
-            created.append(fname)
-            _write_file(staging, fname, data)
-        _fsync_dir(staging)
-        _symlink(os.path.basename(staging), final)
-    except BaseException as exc:
+
+    def cleanup():
         for fname in created:
             try:
                 os.unlink(os.path.join(staging, fname))
             except FileNotFoundError:
                 pass
         os.rmdir(staging)
-        if isinstance(exc, FileExistsError):
-            raise ManifestExistsError("destination name already exists; nothing was written")
+
+    try:
+        for fname, data in ((MANIFEST_NAME, manifest), (SIDECAR_NAME, sidecar)):
+            created.append(fname)
+            _write_file(staging, fname, data)
+        _fsync_dir(staging)
+    except BaseException as exc:
+        cleanup()   # before the commit: nothing is visible, remove only our own files
         if isinstance(exc, OSError):
             raise ManifestWriteError("publication failed: %s" % exc.strerror)
         raise
+
+    try:
+        _symlink(base, final)
+    except BaseException as exc:
+        # The commit outcome is decided by what the name now points at, not
+        # by the exception: the symlink may exist even though the call raised.
+        state = _commit_state(final, base)
+        if state == "not_ours":
+            cleanup()   # not ours: the staging directory was never visible
+        if isinstance(exc, OSError):
+            if state == "ours":
+                raise ManifestWriteError("the commit reported an error but the pair is published "
+                                         "and complete; durability is not confirmed")
+            if state == "unknown":
+                raise ManifestWriteError("publication outcome unknown; the staging directory %s "
+                                         "is kept for inspection" % base)
+            if isinstance(exc, FileExistsError):
+                raise ManifestExistsError("destination name already exists; nothing was written")
+            raise ManifestWriteError("publication failed: %s" % exc.strerror)
+        raise   # interrupts propagate; a published pair is never removed
     try:
         _fsync_dir(parent)
     except OSError as exc:
         raise ManifestWriteError("published, but the parent directory fsync failed (%s); "
                                  "durability is not confirmed" % exc.strerror)
     return final
+
+
+def _commit_state(final, base):
+    """"ours" if final is our symlink, "not_ours" if it is not, else "unknown"."""
+    try:
+        if os.path.islink(final) and os.readlink(final) == base:
+            return "ours"
+        return "not_ours"
+    except OSError:
+        return "unknown"
 
 
 def _read_bounded(dir_fd, fname, limit):
@@ -948,7 +1026,7 @@ def read_split_manifest(parent, name):
     directory holding exactly the two regular files. Lookups are relative to
     directory file descriptors with no-follow flags.
     """
-    if type(parent) is not str or type(name) is not str or not _ID_RE.match(name):
+    if not _normalized_parent(parent) or type(name) is not str or not _ID_RE.match(name):
         raise ManifestNotReadyError("invalid parent or name")
     try:
         dfd = os.open(parent, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
@@ -1030,7 +1108,8 @@ def synthetic_audit_from_cohort(cases, dataset_version, source_fingerprint_sha25
 
 
 __all__ = [
-    "AUDIT_SCHEMA_VERSION", "MANIFEST_NAME", "MANIFEST_SCHEMA_VERSION", "MAX_MANIFEST_BYTES",
+    "AUDIT_SCHEMA_VERSION", "MANIFEST_NAME", "MANIFEST_SCHEMA_VERSION", "MAX_JSON_DEPTH",
+    "MAX_JSON_INT_DIGITS", "MAX_MANIFEST_BYTES",
     "NOTES", "N_CANONICAL", "ORDERING_NOTE", "PARTITION_NAMES", "PARTITION_SIZES",
     "PROTOCOL_SEED", "SIDECAR_NAME", "SPLITS_ALGORITHM_VERSION", "STAGING_PREFIX",
     "STRATUM_POLICY_STATUS", "STRATUM_POLICY_VERSION",
