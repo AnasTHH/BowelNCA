@@ -844,6 +844,8 @@ def validate_split_manifest(manifest_bytes, sidecar_bytes):
 _fsync = os.fsync
 _write = os.write
 _symlink = os.symlink
+_lstat = os.lstat
+_readlink = os.readlink
 
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -971,7 +973,8 @@ def publish_split_manifest(parent, name, result):
                                          "and complete; durability is not confirmed")
             if state == "unknown":
                 raise ManifestWriteError("publication outcome unknown; the staging directory %s "
-                                         "is kept for inspection" % base)
+                                         "is kept for operator inspection and may already be "
+                                         "published" % base)
             if isinstance(exc, FileExistsError):
                 raise ManifestExistsError("destination name already exists; nothing was written")
             raise ManifestWriteError("publication failed: %s" % exc.strerror)
@@ -985,13 +988,26 @@ def publish_split_manifest(parent, name, result):
 
 
 def _commit_state(final, base):
-    """"ours" if final is our symlink, "not_ours" if it is not, else "unknown"."""
+    """Classify the final name after a commit attempt.
+
+    "not_ours" only when the name is positively absent (FileNotFoundError) or
+    positively something else; "ours" only when it is a symlink whose target
+    is base; any other inspection error is "unknown" (keep the staging
+    directory, which may already be referenced).
+    """
     try:
-        if os.path.islink(final) and os.readlink(final) == base:
-            return "ours"
+        st = _lstat(final)
+    except FileNotFoundError:
         return "not_ours"
     except OSError:
         return "unknown"
+    if not stat.S_ISLNK(st.st_mode):
+        return "not_ours"
+    try:
+        target = _readlink(final)
+    except OSError:
+        return "unknown"
+    return "ours" if target == base else "not_ours"
 
 
 def _read_bounded(dir_fd, fname, limit):

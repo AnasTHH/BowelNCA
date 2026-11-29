@@ -1193,12 +1193,63 @@ def test_interrupt_after_losing_race_removes_only_own_staging(tmp_path, result, 
     assert os.readlink(str(tmp_path / "run1")) == ".splits-staging-winner"
 
 
-def test_unknown_commit_outcome_keeps_staging(tmp_path, result, monkeypatch):
+def _transient_lstat_on(path, exc):
+    real = os.lstat
+
+    def lstat(p, *args, **kwargs):
+        if p == path:
+            raise exc
+        return real(p, *args, **kwargs)
+    return lstat
+
+
+@pytest.mark.parametrize("commit_exc", [OSError(errno.EIO, "injected"), KeyboardInterrupt()],
+                         ids=["oserror", "interrupt"])
+def test_unknown_commit_outcome_keeps_published_pair(tmp_path, result, monkeypatch, commit_exc):
+    # The real symlink is created, the commit call then fails, and the real
+    # classifier's lstat of the final name hits a transient EIO.
+    final = os.path.join(str(tmp_path), "run1")
+    monkeypatch.setattr(S, "_symlink", _commit_then(commit_exc))
+    monkeypatch.setattr(S, "_lstat", _transient_lstat_on(final, OSError(errno.EIO, "transient")))
+    if isinstance(commit_exc, OSError):
+        with pytest.raises(S.ManifestWriteError, match="outcome unknown"):
+            S.publish_split_manifest(str(tmp_path), "run1", result)
+    else:
+        with pytest.raises(KeyboardInterrupt):
+            S.publish_split_manifest(str(tmp_path), "run1", result)
+    monkeypatch.setattr(S, "_lstat", os.lstat)
+    monkeypatch.setattr(S, "_symlink", ORIG["_symlink"])
+    assert S.read_split_manifest(str(tmp_path), "run1").manifest_bytes() == \
+        result.manifest_bytes()
+
+
+def test_readlink_failure_is_unknown_and_keeps_pair(tmp_path, result, monkeypatch):
+    def failing_readlink(p, *args, **kwargs):
+        raise OSError(errno.EIO, "transient")
+    monkeypatch.setattr(S, "_symlink", _commit_then(OSError(errno.EIO, "injected")))
+    monkeypatch.setattr(S, "_readlink", failing_readlink)
+    with pytest.raises(S.ManifestWriteError, match="outcome unknown"):
+        S.publish_split_manifest(str(tmp_path), "run1", result)
+    monkeypatch.setattr(S, "_readlink", os.readlink)
+    monkeypatch.setattr(S, "_symlink", ORIG["_symlink"])
+    S.read_split_manifest(str(tmp_path), "run1")
+
+
+def test_commit_state_classifier(tmp_path):
+    final = str(tmp_path / "run1")
+    assert S._commit_state(final, ".splits-staging-a") == "not_ours"       # absent
+    os.symlink(".splits-staging-a", final)
+    assert S._commit_state(final, ".splits-staging-a") == "ours"
+    assert S._commit_state(final, ".splits-staging-b") == "not_ours"       # different target
+    os.unlink(final)
+    os.mkdir(final)
+    assert S._commit_state(final, ".splits-staging-a") == "not_ours"       # not a symlink
+
+
+def test_commit_failure_with_absent_destination_cleans_up(tmp_path, result, monkeypatch):
     def failed(src, dst):
         raise OSError(errno.EIO, "injected")
     monkeypatch.setattr(S, "_symlink", failed)
-    monkeypatch.setattr(S, "_commit_state", lambda final, base: "unknown")
-    with pytest.raises(S.ManifestWriteError, match="outcome unknown"):
+    with pytest.raises(S.ManifestWriteError, match="publication failed"):
         S.publish_split_manifest(str(tmp_path), "run1", result)
-    names = _listing(tmp_path)
-    assert len(names) == 1 and names[0].startswith(S.STAGING_PREFIX)   # inert orphan
+    assert _listing(tmp_path) == []
