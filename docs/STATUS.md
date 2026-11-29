@@ -4,9 +4,9 @@ summary: Feature-augmented OctreeNCA for jejunum-ileum MRI segmentation (researc
 state: active
 health: yellow
 phase: Stage 1A (Xavier environment) plus D19 synthetic-only CPU development
-focus: D19 synthetic-only, CPU-only development: P1, P2 and the D32 amendment merged; P4 (inverse mapping and metrics, D28, issue #13) is in review.
+focus: D19 synthetic-only, CPU-only development: P1, P2, P4 and the D32 amendment merged; P7 (split tooling, issue #16) is in review; P8 is next.
 next:
-  - Review P4 (issue #13) and obtain the scientific lead's decision on the provisional HD95 surface convention (D27)
+  - Review P7 (issue #16); obtain the scientific lead's decisions on the HD95 surface convention (D27, issue #15) and the provisional D29 strata
   - Human administrator completes Stage 1A and publishes the redacted reports/stage_1a.md
   - Settle the OctreeNCA licensing decision (D17) before Stage 1B
 blockers:
@@ -14,7 +14,7 @@ blockers:
 waiting_on: Anas (Stage 1A administration, license decision)
 target: 2026-12-16 OctreeNCA licensing decision deadline (D17)
 updated: 2026-11-29
-updated_by: Claude (D32 merged, issue #8 closed; P4 in review; Anas to confirm)
+updated_by: Claude (P4 merged; P7 in review; Anas to confirm)
 ---
 
 ## Where we are
@@ -24,8 +24,11 @@ Stage 0 was approved by the scientific lead on 2026-11-26, together with D24 (St
 D31). Security enforcement (gitleaks, hooks, publication allowlist, private-link checks) is merged.
 D19 P1 (synthetic fixtures and canonical digest, PR #6) and P2 (validated source-label mapping, PR #12)
 merged on 2026-11-29, each verified by post-merge CI on main. No model has been trained or validated, and this repository holds no MRI data, weights or results.
-D19 P4 (original-grid inverse mapping, Dice and provisional HD95, issue #13) is in review and not
-merged; its HD95 boundary-surface convention is provisional until the scientific lead agrees (D27).
+D19 P4 (original-grid inverse mapping, Dice and provisional HD95) merged on 2026-11-29 at `de00331`
+with green post-merge CI; its HD95 surface convention stays provisional until the scientific lead
+agrees (D27, issue #15). D19 P7 (deterministic patient-disjoint split tooling, issue #16) is in review
+and not merged; its stratum parameters (D29) and allocation are provisional, and no real split exists.
+P8 follows P7.
 Health is yellow only because the D17 licensing deadline gates Stage 1B. The D32 amendment
 (owner-reported, 28 Nov 2026) was merged on 2026-11-29 (PR #11; issue #8 closed): no separate data
 steward is needed, the owner holds the restricted data role and the scientific lead approves the
@@ -48,4 +51,4 @@ dataset rights, applicable institutional policy and practical access isolation (
 - [`DEVELOPMENT_PLAN_v1.2.md`](DEVELOPMENT_PLAN_v1.2.md): authoritative specification
 - [`STAGE_GATES.md`](STAGE_GATES.md): stages and sign-off gates
 - [`DECISIONS.md`](DECISIONS.md): approvals and decisions log
-- [`SYNTHETIC_FIXTURES.md`](SYNTHETIC_FIXTURES.md), [`LABEL_MAPPING.md`](LABEL_MAPPING.md): D19 P1 and P2 package contracts
+- [`SYNTHETIC_FIXTURES.md`](SYNTHETIC_FIXTURES.md), [`LABEL_MAPPING.md`](LABEL_MAPPING.md), [`EVALUATION_MAPPING_AND_METRICS.md`](EVALUATION_MAPPING_AND_METRICS.md), [`SPLIT_TOOLING.md`](SPLIT_TOOLING.md): D19 P1, P2, P4 and P7 package contracts
