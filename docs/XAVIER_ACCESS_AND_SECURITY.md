@@ -32,7 +32,7 @@
 
 | Account | Role | Privilege | Used for |
 |---|---|---|---|
-| `<admin-account>` (new) | Human administration only | Password-protected sudo. **Never `NOPASSWD`** | Approved package installs, permission setup, dataset transfers from the steward's manifest |
+| `<admin-account>` (new) | Human administration only | Password-protected sudo. **Never `NOPASSWD`** | Approved package installs, permission setup, dataset transfers from the approved allowed-transfer manifest (D31, D32) |
 | `<research-account>` (existing SSH research identity) | Research execution | **No sudo.** Not in `docker`, `sudo`, `admin`, `wheel`, `lxd`, `libvirt` or `disk` | Virtualenvs, the installer, training, tests and any future remote agent session |
 
 - Each account has its own ED25519 key. The admin key is never used for research sessions.
@@ -145,8 +145,8 @@ Review each command before running it. No step touches `/data`, the kernel, JetP
 
 ## 4. Dataset isolation (required before Stage 2 data transfer)
 
-- **Locked test cohort (52 cases) and all alternate annotations: never on the Xavier.** Enforced by the data steward's transfer manifest, not by device permissions.
-- `/data/bowelnca/datasets/` holds only the approved 50 development cases, written by `<admin-account>` from the steward's manifest with checksums, read-only to `<research-account>` (section 3.2).
+- **Locked test cohort (52 cases) and all alternate annotations: never on the Xavier.** Enforced by the allowlisted transfer manifest prepared in the restricted data role (D32) and by keeping restricted storage off the device, not by device permissions.
+- `/data/bowelnca/datasets/` holds only the approved 50 development cases, written by `<admin-account>` from the approved allowed-transfer manifest with checksums, read-only to `<research-account>` (section 3.2).
 - `derived/`, `checkpoints/` and `experiments/` are research-writable.
 - Before the first transfer, verify: `verify_workspace.sh --layout separated` passes (datasets not research-writable); the file list equals the approved manifest; no other copies exist on the device.
 
