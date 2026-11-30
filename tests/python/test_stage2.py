@@ -550,7 +550,7 @@ def test_destination_measurement_needs_only_the_tree(tmp_path):
     src = os.path.dirname(os.path.dirname(os.path.abspath(S.__file__)))
     work = tmp_path / "destination-cwd"
     work.mkdir()
-    proc = subprocess.run([sys.executable, "-I", "-c",
+    proc = subprocess.run([sys.executable, "-I", "-B", "-c",
                            "import sys; sys.path.insert(0, sys.argv[1]); "
                            "from bowelnca import stage2; sys.exit(stage2.main(sys.argv[2:]))",
                            src, "measure-tree", root],
