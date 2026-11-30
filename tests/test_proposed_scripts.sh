@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC1090,SC2034,SC2317  # sourcing scripts under test; overrides are called indirectly
 # Regression tests for scripts/proposed/install_xavier_env.sh,
-# scripts/verify_workspace.sh and scripts/lib/workspace_checks.sh.
+# scripts/verify_workspace.sh, scripts/lib/workspace_checks.sh and the argument
+# checks of scripts/proposed/run_octreenca_1b_cpu_probe.sh.
 #
 # Synthetic, CPU-only, no network. External tools (curl, python3, nvcc,
 # ldconfig, uname, the venv's python/pip) are stubs on PATH or in a temp tree;
@@ -621,6 +622,23 @@ reset_state; make_ws interim
 interim_sudo="$( (export FAKE_GROUPS="research sudo"; run_ver) 2>&1 || true)"
 grep -q "WARN  account is in privileged group 'sudo'" <<<"$interim_sudo" && ok "interim layout warns (not fails) on sudo membership" \
   || bad "interim sudo warning missing"
+
+# Stage 1B probe launcher: argument validation runs before any privileged step.
+probe_launcher="$repo_root/scripts/proposed/run_octreenca_1b_cpu_probe.sh"
+probe_rc() { local rc=0; bash "$probe_launcher" "$@" >/dev/null 2>&1 || rc=$?; echo "$rc"; }
+[ "$(probe_rc)" -eq 2 ] && ok "probe launcher: no phase is a usage error" || bad "probe launcher accepted no phase"
+[ "$(probe_rc bogus)" -eq 2 ] && ok "probe launcher: unknown phase is a usage error" || bad "probe launcher accepted an unknown phase"
+[ "$(probe_rc setup --repo .)" -eq 2 ] && ok "probe launcher: setup needs a reviewed commit" || bad "probe launcher setup ran without a commit"
+[ "$(probe_rc setup --repo . --reviewed-commit abc123)" -eq 2 ] && ok "probe launcher: short commit rejected" || bad "probe launcher accepted a short commit"
+[ "$(probe_rc run --repo .)" -eq 2 ] && ok "probe launcher: run takes no arguments" || bad "probe launcher run accepted arguments"
+if [ "$(id -u)" -ne 0 ]; then
+  [ "$(probe_rc run)" -eq 3 ] && ok "probe launcher: refuses without root" || bad "probe launcher ran without root"
+  [ ! -e /srv/octprobe ] && ok "probe launcher: non-root refusal creates nothing" || bad "probe root exists after refusal"
+fi
+grep -q -- '--net' "$probe_launcher" && grep -q 'memory.limit_in_bytes' "$probe_launcher" \
+  && grep -q 'timeout --kill-after' "$probe_launcher" && grep -q -- '--no-new-privs' "$probe_launcher" \
+  && grep -q 'env -i' "$probe_launcher" && ok "probe launcher keeps netns, memory cgroup, timeout, no_new_privs and env -i" \
+  || bad "probe launcher lost an isolation control"
 
 if [ -s "$work/failed" ]; then printf '%d check(s) failed\n' "$(wc -l < "$work/failed")"; exit 1; fi
 n_ok="$(wc -l < "$work/ok")"

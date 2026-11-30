@@ -15,7 +15,11 @@ acquisition and paid compute need separate authorization.
 - **Probe:** `tests/reference/octreenca_1b_cpu_probe.py`. It imports the actual
   `OctreeNCA3DPatch2` model class and the `WeightedLosses` Dice+BCE loss path. It does
   not run `train_prostate2.py`, which executes a study, training, evaluation and OOD
-  evaluation at module top level. It is not in pytest's testpaths, the dev lock or CI.
+  evaluation at module top level. The probe itself is not in pytest's testpaths, the dev
+  lock or CI; its helpers are tested without torch or upstream code by
+  `tests/python/test_octreenca_probe_harness.py`.
+- **Launcher:** `scripts/proposed/run_octreenca_1b_cpu_probe.sh` (setup, run, cleanup),
+  which supplies the isolation and the external limits.
 - **Data:** one synthetic phantom generated in memory (a bright ellipsoid plus a tube on
   a dim noisy background). No datasets, checkpoints, deserialization, network, GPU or
   logging service.
@@ -47,7 +51,9 @@ PIL), the unused ViTCA option (torchvision, requests, PIL), or nothing at runtim
 `requests`, `matplotlib`, `matplotlib.pyplot`, `PIL`, `PIL.Image`, `PIL.ImageDraw`,
 `PIL.ImageFont`.
 
-Any call or attribute use on a stub raises and fails the probe. The stubs are installed
+Any call, iteration, indexing or truth test on a stub raises, and every such use is
+recorded: a recorded use makes the outcome FAIL even if upstream code caught the
+exception. Ordinary introspection (dunder lookups, `find_spec`) is not a use. The stubs are installed
 only after numpy and torch are imported. No upstream file is patched, so there is no
 patch artifact. The optional CUDA inference extension must **not** be importable, and
 the harness refuses to run if it is.
@@ -72,18 +78,24 @@ unpatched coarsest level.
 
 ### Checks, in order
 
-1. **Preflight:**
-   - CPython 3.11 on Linux x86_64 and `torch 2.14.1+cpu`, with no CUDA device visible;
+1. **Preflight** (a refusal here exits 3):
+   - CPython 3.11 on Linux x86_64;
    - the upstream checkout is at the pinned commit with no modified or untracked files;
-   - the evidence path is outside both checkouts and does not already exist;
-   - all network sockets are blocked.
+   - the installed package versions equal the lock, and the optional CUDA extension is
+     absent;
+   - every `config['…']` key read by the three upstream files on the model and loss path
+     is present in the probe configuration (static AST scan, no execution; two keys read
+     only on the shared-model branch are exempt);
+   - the hierarchy is valid;
+   - the evidence and diagnostic paths are outside both checkouts and do not exist.
+   After the imports: `torch 2.14.1+cpu` with no CUDA device visible.
 2. **Instantiation:** the model is built and its parameters are counted.
-3. **Step 1:**
-   - the forward pass and the loss are finite;
-   - every level's NCA has finite, nonzero gradients;
-   - the optimizer step changes the parameters.
-4. **Overfit:** 100 steps in total, with evaluation Dice (sigmoid > 0.5, full volume)
-   before and after.
+3. **Every training step:** logits and target have the same shape and are finite, the
+   loss is a finite tensor, and the parameters are finite after the optimizer step.
+4. **Step 1 in addition:** every level's NCA has finite, nonzero gradients, and the
+   optimizer step changes the parameters.
+5. **Overfit:** 100 steps in total, with evaluation Dice (sigmoid > 0.5, full volume)
+   before and after, then a final budget check.
 
 ### Predeclared outcome (not retuned after the run)
 
@@ -91,38 +103,79 @@ unpatched coarsest level.
 |---|---|
 | **PASS** | All checks pass, the mean loss of the last 10 steps is at most 0.7 × the mean of the first 10, and the final evaluation Dice is at least 0.5 |
 | **PARTIAL** | All plumbing checks pass but an overfit criterion is missed. Reported as such; no second run without new authorization |
-| **FAIL** | A check, numerical guard, stub use or budget fails |
+| **FAIL** | A check, numerical guard, stub use or budget fails, fewer than 100 steps complete, the evidence holds a nonfinite value, or the launcher reports an external termination |
 
-### Budget (the run stops when any limit is hit)
+### Budget and isolation (enforced by the launcher, not by the harness)
 
-- One ephemeral, zero-charge CPU session.
-- At most 30 minutes from preflight to evidence.
-- At most 4 GiB peak resident memory.
-- No GPU and no paid usage.
-- Nothing persists except the sanitized evidence record.
+`scripts/proposed/run_octreenca_1b_cpu_probe.sh` enforces the bounds at the OS level.
+The harness repeats the time and memory checks cooperatively for reporting only.
+
+| Bound | Enforcement |
+|---|---|
+| One run, no retry | `run` refuses if evidence or a launcher record already exists |
+| 30 minutes | `timeout --kill-after=30s 30m` around the whole namespace tree |
+| 4 GiB memory | A memory cgroup (v1 limit and swap limit, or v2 `memory.max` with swap 0); refuses if the limit does not read back, or if swap exists and cannot be limited |
+| No network egress | A new, empty network namespace (only a down loopback); refuses if any other interface is visible. Network is used only in `setup` |
+| No GPU | Refuses if a GPU device node exists; CPU-only torch build; `CUDA_VISIBLE_DEVICES` empty |
+| No credentials or private mounts | New mount and PID namespaces; tmpfs over `/root`, `/home`, `/tmp`, `/var/tmp`, `/mnt`, `/media`, `/opt` and `/run`; host processes invisible; the probe tree is read-only except its output directory |
+| Unprivileged | A dedicated system user with no capabilities, `no_new_privs`, `env -i` with only `PATH`, `HOME`, `TMPDIR`, locale and thread variables, and stdin from `/dev/null` |
+| Zero charge | Not verifiable by a script. The operator runs it in an ephemeral, zero-charge CPU session |
+
+The sandbox is a disposable container run as root, because namespaces and cgroups need
+it. That container also holds the agent's own credentials, so isolation comes from the
+namespaces, the unprivileged user and the empty environment above. If the host cannot
+create them, the launcher refuses rather than running unbounded. Nothing persists except
+the sanitized evidence; `cleanup` removes the probe root and user.
+
+The launcher was exercised with a dummy payload in place of Python (not the probe): the
+payload saw an empty environment, empty hidden paths, only a down loopback, no
+capabilities, a read-only probe tree and stdin from `/dev/null`; a 3 second limit was
+reported as `timeout`, a 64 MiB limit as `memory-limit`, and a second `run` refused.
+
+### Failure handling
+
+- An error is recorded with its stage, exception type and a path-free category
+  (`stub-used`, `guard`, `memory`, `import`, `upstream-contract`, `runtime`, `other`).
+  The probe's own refusal messages are fixed strings and are recorded too. The raw
+  traceback goes only to a private diagnostic file, which is never published.
+- Upstream's loss calls `input()` on one error path; the harness makes `input()` raise
+  instead of blocking.
+- The evidence file is created exclusively with mode 0600. A nonfinite value anywhere in
+  it replaces the record with a minimal FAIL record.
+- The launcher classifies the termination as `exited`, `timeout`, `memory-limit` or
+  `signal`. Anything but `exited` is FAIL, also when no evidence JSON exists.
 
 ## Execution (only after acceptance; one run)
 
+In a disposable, zero-charge CPU container, from a clean BowelNCA checkout at the
+reviewed commit `$SHA`, as root inside that container (no host or device privileges):
+
 ```bash
-# isolated, ephemeral environment; nothing installed system-wide
-git clone https://github.com/MECLabTUDA/OctreeNCA.git "$WORK/octreenca"
-git -C "$WORK/octreenca" checkout --detach 0131eeb7282dd07651a59f336deaeddfbb1b53b7
-python3.11 -m venv "$WORK/venv"
-"$WORK/venv/bin/pip" install --require-hashes --no-deps --only-binary=:all: \
-    -r env/reference/requirements-octreenca-1b.lock
-"$WORK/venv/bin/pip" check
-"$WORK/venv/bin/python" -I tests/reference/octreenca_1b_cpu_probe.py \
-    --upstream "$WORK/octreenca" --out "$WORK/octreenca-1b-cpu-probe.json"
+bash scripts/proposed/run_octreenca_1b_cpu_probe.sh setup --repo "$PWD" --reviewed-commit "$SHA"
+bash scripts/proposed/run_octreenca_1b_cpu_probe.sh run
+# copy /srv/octprobe/out/evidence.json and launcher.json for the sanitized summary
+bash scripts/proposed/run_octreenca_1b_cpu_probe.sh cleanup
 ```
 
-`$WORK` is a scratch directory outside this repository. The evidence JSON records:
+`setup` copies the harness and lock from the reviewed commit, clones upstream at the pin,
+and installs the lock into a venv with `pip --isolated --require-hashes --no-deps
+--only-binary=:all:` and `pip check`, then makes the tree root-owned and read-only.
+`run` executes the harness once inside the bounds above. Exit status: 0 PASS, 1 PARTIAL,
+2 FAIL, 3 refusal.
+
+The evidence JSON records:
 
 - the outcome and every check;
 - the per-step losses, Dice before and after, the parameter count and the median
   seconds per step;
 - the peak memory and wall time;
 - the versions, seed and configuration;
-- the upstream commit, and the SHA-256 of the harness and of the lock.
+- the upstream commit, the reviewed BowelNCA commit, and the SHA-256 of the harness and
+  of the lock;
+- on failure, the stage, exception type and category.
+
+`launcher.json` adds the termination class, exit status, wall time, the enforced limits,
+the cgroup's peak usage and OOM-kill count.
 
 It records no hostnames, user names or absolute paths. A sanitized summary is posted on
 issue #20. Any constraint 10 fields not covered by the JSON are recorded by hand. No
