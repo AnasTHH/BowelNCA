@@ -142,12 +142,24 @@ bash scripts/verify_workspace.sh --layout separated           # target layout af
 
 [`scripts/proposed/xavier_smoke_test.py`](../scripts/proposed/xavier_smoke_test.py). Bounded, not a benchmark; no power or clock changes.
 1. **Scoped environment:** `VIRTUAL_ENV` is the interpreter's prefix; `CUDA_HOME` is `/usr/local/cuda`; `nvcc` on PATH comes from it; its `lib64` is on `LD_LIBRARY_PATH`; torch/matplotlib/XDG caches are inside the venv.
+   `OPENBLAS_CORETYPE` equals `CORTEXA57` (section 6.1), checked before NumPy or torch is imported.
 2. **Torch build:** `torch.version.cuda == "11.4"`, `torch.cuda.is_available()`, cuDNN present.
-3. **Tensor functionality:** a 1024×1024 float32 matmul on the GPU matches the CPU result (`allclose`, rtol 1e-3, atol 1e-2); the maximum absolute error is recorded.
-4. **Memory allocation:** 256 MiB allocated on the GPU, written, read back and released; peak allocated must be at least 256 MiB.
-5. **Sci stage only:** every `name==version` pin in the sci lock is installed at exactly that version, and `numpy scipy skimage nibabel SimpleITK torchio einops batchgenerators matplotlib sklearn pandas PIL tqdm` import (matplotlib with the Agg backend).
+3. **Independent reference:** the original 1024×1024 float32 input (float32 `arange / 1e6`, built in torch as before) is checked finite; its float64 product is computed with NumPy and anchored by six BLAS-free `math.fsum` dot products (products of float32 values are exact in float64).
+4. **CPU GEMM correctness:** torch float32 and float64 CPU matmuls written into **NaN-filled** output buffers, three repetitions each, must be finite and match the reference (float32: rtol 1e-3, atol 1e-2; float64: rtol 1e-10, atol 1e-10). Finiteness and closeness are separate checks.
+5. **Tensor functionality (GPU):** the GPU float32 matmul of the same input must be finite and match the same float64 reference (rtol 1e-3, atol 1e-2, as before); the maximum absolute error is recorded. A CPU fault can no longer be reported as a GPU mismatch.
+6. **Memory allocation:** 256 MiB allocated on the GPU, written, read back and released; peak allocated must be at least 256 MiB.
+7. **Sci stage only:** every `name==version` pin in the sci lock is installed at exactly that version, and `numpy scipy skimage nibabel SimpleITK torchio einops batchgenerators matplotlib sklearn pandas PIL tqdm` import (matplotlib with the Agg backend).
 
-**Recorded** (JSON, embedded in the environment record): the imported torch version, CUDA build, cuDNN version, device name and compute capability, matmul error and time, total/free-before/free-after/peak memory in MiB, each check's result, and for sci the imported module versions. **Pass criteria:** every check passes, `pip check` is clean, and the record ends with `result: pass`. Attach the record (redacted) to the Stage 1A report.
+**Recorded** (strict JSON, embedded in the environment record; non-finite diagnostics are written as strings, never bare NaN): the imported torch version, CUDA build, cuDNN version, device name and compute capability, `OPENBLAS_CORETYPE`, the fsum anchors, every CPU GEMM repetition (non-finite count, maximum error), GPU matmul error, non-finite count and time, total/free-before/free-after/peak memory in MiB, each check's result, and for sci the imported module versions. **Pass criteria:** every check passes, `pip check` is clean, and the record ends with `result: pass`. Attach the record (redacted) to the Stage 1A report.
+
+
+### 6.1 Known host defect: system OpenBLAS kernel selection (issue #7)
+
+The first D22 run (`D22-2026-11-30-AN`, 30 Nov 2026) failed its smoke test with a NaN matmul error. Owner-approved bounded diagnostics (throwaway venv with the same pinned wheel and locks, deleted afterwards; no sudo) located the fault on the **CPU** side. The NVIDIA wheel uses the system OpenBLAS (`0.3.8+ds-1ubuntu0.20.04.1`, `openblas-pthread`, DYNAMIC_ARCH). On the Xavier's Carmel cores it auto-selects its generic `armv8` GEMM kernel, which does not ignore the output buffer when β = 0: a NaN-filled `out=` buffer gives NaN results, float64 is affected, and single-threading or `OPENBLAS_CORETYPE=ARMV8` does not help. The GPU (cuBLAS) result was correct throughout (error 1.5e-3 against float64), and NumPy's own bundled OpenBLAS was correct.
+
+**Mitigation:** the venv hook exports `OPENBLAS_CORETYPE=CORTEXA57`, so every process started after `activate` (including the smoke test) uses the Cortex-A57 kernel. In 6 of 6 fresh diagnostic processes this gave no NaN for fresh, zero-filled and NaN-filled buffers and for float64 (float32 error 8.9e-4, float64 error 0.0). This is an evidence-supported diagnosis, not a source-level proof of the kernel defect.
+
+**Limits:** the variable must be in the environment **before** NumPy or torch load OpenBLAS, so start a fresh process after activation. `deactivate` does not unset it; use a new shell for unrelated work. Code that runs outside the venv hook (for example plain system Python) is **not** covered. No system package or environment was changed; replacing the system OpenBLAS would need a separate privileged decision.
 
 ## 7. Rollback
 

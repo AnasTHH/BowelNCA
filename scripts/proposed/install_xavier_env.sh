@@ -254,6 +254,12 @@ export TORCH_HOME="\${VIRTUAL_ENV}/.cache/torch"
 export TORCH_EXTENSIONS_DIR="\${VIRTUAL_ENV}/.cache/torch_extensions"
 export MPLCONFIGDIR="\${VIRTUAL_ENV}/.cache/matplotlib"
 export PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_INPUT=1 PYTHONNOUSERSITE=1
+# Xavier host defect (issue #7, D22): the system OpenBLAS 0.3.8 auto-selects its
+# generic armv8 GEMM kernel on Carmel, which leaks the output buffer's previous
+# contents (including NaN) into results when beta = 0. Force the Cortex-A57
+# kernel for every process started after activation. It must be set before
+# NumPy or torch load OpenBLAS; deactivate does not unset it, so use a fresh shell.
+export OPENBLAS_CORETYPE=CORTEXA57
 EOF
   } > "$hook" || return 1
   [ -s "$hook" ] || return 1
