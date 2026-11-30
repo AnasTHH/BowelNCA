@@ -7,14 +7,14 @@ phase: Stage 1A (Xavier environment) plus D19 synthetic-only CPU development; St
 focus: OctreeNCA licensing record (D12/D17, issue #20) in review; D19 P8 run manifests (issue #19); D33 final HD95 rules (issue #15).
 next:
   - Review the D12/D17 licensing record (issue #20), then the Stage 1B reproduction proposal under D18
-  - Human administrator completes Stage 1A and publishes the redacted reports/stage_1a.md
+  - Stage 1A: merge the D22 execution record, then run the core install and bounded CUDA smoke test on the Xavier (D21 and W2 done 2026-11-30)
   - Complete D19 P8 (issue #19) and the final D33 HD95 rules (issue #15); confirm the provisional D29 strata
 blockers:
   - Stage 1B also needs its reproduction proposal accepted plus separate compute and data permissions (D18)
 waiting_on: Anas (Stage 1A administration, review of the licensing record)
 target: Stage 1B reproduction proposal after the licensing record is accepted
 updated: 2026-11-30
-updated_by: Claude (licensing record for issue #20; Anas to confirm)
+updated_by: Claude (licensing record for issue #20; D21 executed, W2 passed, D22 execution reference proposed; Anas to confirm)
 ---
 
 ## Where we are
@@ -43,7 +43,7 @@ audit and split. D32 does not authorize Stage 2. Stage 2 entry conditions are no
 | Stage | State | Gate |
 | --- | --- | --- |
 | 0 Jetson inventory and toolchain proposal | done | Approved 2026-11-26 |
-| 1A Xavier environment | in progress (manual, human administrator) | Review before 1B |
+| 1A Xavier environment | in progress: D21 and W2 done 2026-11-30; D22 record proposed | Review before 1B |
 | 1B Upstream reproduction | planned | License record (D12/D17) in review; reproduction proposal, D18 environment, compute and data permissions |
 | 2 Data audit and patient-disjoint split | planned | Owner audit and split, approved by the scientific lead (D32) |
 | 3 GPU benchmark pilot | planned | Requires 1B and 2 |
