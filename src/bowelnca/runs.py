@@ -97,10 +97,11 @@ PAIR_ALLOWED_DIFFERENCES = ("run_id", "model.arm", "model.input_channels", "mode
                             "model.feature_definitions_version", "model.input_width_adaptation",
                             "model.config.input_width")
 
-PAIR_DISCLAIMER = ("A passing pair check means only that two unsigned records declare matched "
+PAIR_DISCLAIMER = ("A passing pair check means only that two unsigned records declare compatible "
                    "conditions. It does not authenticate the records, does not prove that the "
                    "runs executed as declared or on identical hardware, does not verify any "
-                   "test-cohort pairing, and is not a scientific result.")
+                   "test-cohort pairing, confers no confirmatory eligibility and is not a "
+                   "scientific result.")
 
 #: Evaluator identity of the running code; records must match it exactly.
 THRESHOLD_POLICY_VERSION = _inverse.ThresholdPolicy().version
@@ -138,8 +139,14 @@ OUTCOME_INT_BOUNDS = {
 OUTCOME_FIELDS = tuple(sorted(tuple(OUTCOME_INT_BOUNDS) + ("checkpoint_sha256",
                                                            "checkpoint_selected_utc")))
 #: Evidence a completed record must carry as observed values.
-COMPLETED_REQUIRED = ("steps_completed", "samples_seen", "checkpoint_sha256",
-                      "checkpoint_selected_step")
+COMPLETED_REQUIRED = ("steps_completed", "samples_seen", "parameter_count", "checkpoint_sha256",
+                      "checkpoint_bytes", "checkpoint_selected_step", "checkpoint_selected_utc")
+#: The only outcome fields that may be marked "not_applicable", and when:
+#: GPU memory for a declared CPU-only run (environment.gpu_type is
+#: not_applicable), epochs when the sampler has no epoch concept
+#: (training.planned_epochs is null). Core training and checkpoint evidence
+#: can never be "not_applicable".
+NOT_APPLICABLE_OUTCOME_FIELDS = ("peak_gpu_memory_bytes", "epochs_completed")
 #: Execution budget fields compared within a completed pair.
 BUDGET_FIELDS = ("steps_completed", "samples_seen", "epochs_completed")
 #: Measured fields that are expected to differ between arms; reported only.
@@ -551,12 +558,29 @@ def _check_outcome_and_status(r):
     _keys(out, OUTCOME_FIELDS, "outcome")
     for k in OUTCOME_FIELDS:
         _fact(out[k], "outcome." + k, _outcome_inner(k))
+    cpu_only = r["environment"]["gpu_type"] == {"unavailable": "not_applicable"}
+    no_epochs = r["training"]["planned_epochs"] is None
+    for k in OUTCOME_FIELDS:
+        if out[k] == {"unavailable": "not_applicable"}:
+            if k == "peak_gpu_memory_bytes" and cpu_only:
+                continue
+            if k == "epochs_completed" and no_epochs:
+                continue
+            _fail("outcome." + k, "may be not_applicable only for GPU memory of a declared "
+                                  "CPU-only run or epochs of a sampler without epochs")
+    if no_epochs and _observed(out["epochs_completed"]):
+        _fail("outcome.epochs_completed", "must be not_applicable when training.planned_epochs "
+                                          "is null")
     if status == "completed":
         if r["failure_code"] is not None:
             _fail("failure_code", "must be null for a completed record")
         for k in COMPLETED_REQUIRED:
             if not _observed(out[k]):
                 _fail("outcome." + k, "a completed record must carry an observed value")
+        for k in ("steps_completed", "samples_seen"):
+            if out[k]["value"] < 1:
+                _fail("outcome." + k, "a completed training record needs at least one step "
+                                      "and one sample")
     else:
         _match(r["failure_code"], _ID_RE, "failure_code", "an identifier for a failed record")
     steps = out["steps_completed"]
@@ -743,22 +767,29 @@ def cohort_section(result, training_partition, archive_sha256):
     return section
 
 
-def verify_cohort(record, manifest_bytes, sidecar_bytes):
-    """Check the record's cohort against a strictly validated P7 manifest pair.
+def verify_cohort(record, manifest_bytes, sidecar_bytes, archive_sha256):
+    """Check the record's cohort against a trusted P7 manifest pair and archive digest.
 
-    Messages name fields only, never case identifiers.
+    ``manifest_bytes`` and ``sidecar_bytes`` must come from the trusted
+    private split storage and ``archive_sha256`` from the authorized external
+    dataset record, never from the record itself. Every ``data`` field is
+    compared. Messages are category-level: they name fields, never case or
+    patient identifiers, and P7's own error text is not forwarded.
     """
     if type(record) is not RunRecord:
         raise RunRecordValidationError("record must be a RunRecord")
+    if type(archive_sha256) is not str or not _HEX64_RE.match(archive_sha256):
+        raise RunRecordValidationError("archive_sha256 must be 64 lowercase hex digits")
     try:
         result = _splits.validate_split_manifest(manifest_bytes, sidecar_bytes)
-    except _splits.SplitError as exc:
-        raise CohortMismatchError("split manifest is invalid: %s" % exc)
+    except _splits.SplitError:
+        raise CohortMismatchError("split manifest failed strict P7 validation") from None
     d = record.as_dict()["data"]
-    expected = cohort_section(result, d["training_partition"], d["archive_sha256"])
+    expected = cohort_section(result, d["training_partition"], archive_sha256)
     bad = sorted(k for k in expected if expected[k] != d[k])
     if bad:
-        raise CohortMismatchError("cohort does not match the split manifest: %s" % ", ".join(bad))
+        raise CohortMismatchError("cohort does not match the trusted split manifest or archive "
+                                  "digest: %s" % ", ".join(bad))
 
 
 def evaluation_section(arm, policy=None, policy_frozen=False):
@@ -811,7 +842,7 @@ class PairReport:
     notes: tuple                    # informational (non-consequential deviations)
     measured_differences: tuple     # (field, a_value, b_value) for expected arm differences
     valid_completed_comparison: bool
-    confirmatory_eligible: bool
+    primary_records_compatible: bool  # record-level n=40 compatibility only; not eligibility
     disclaimer: str = PAIR_DISCLAIMER
 
     @property
@@ -848,16 +879,48 @@ def _strip_allowed(plan):
     return plan
 
 
-def check_ab_pair(a, b, mode="exploratory"):
-    """Check that Arm A record ``a`` and Arm B record ``b`` declare matched conditions.
+def _evidence_issues(name, r):
+    """Per-record reasons a completed training comparison cannot be certified."""
+    issues = []
+    if not any(u["status"] == "pinned" for u in r["code"]["upstream"]):
+        issues.append("%s upstream identity is a placeholder or missing (incomplete "
+                      "declaration, not an actual OctreeNCA run)" % name)
+    if r["record_status"] != "completed":
+        if r["record_status"] == "failed":
+            issues.append("%s run failed (%s)" % (name, r["failure_code"]))
+        return issues
+    o, t = r["outcome"], r["training"]
+    steps = o["steps_completed"]["value"]
+    if steps < t["max_steps"]:
+        issues.append("%s stopped early: outcome.steps_completed is below training.max_steps"
+                      % name)
+    if o["samples_seen"]["value"] != steps * t["sampler"]["samples_per_step"]:
+        issues.append("%s outcome.samples_seen does not equal steps_completed x "
+                      "sampler.samples_per_step" % name)
+    if t["planned_epochs"] is not None and _observed(o["epochs_completed"]) and \
+            o["epochs_completed"]["value"] != t["planned_epochs"]:
+        issues.append("%s outcome.epochs_completed differs from training.planned_epochs" % name)
+    return issues
 
-    ``mode="primary"`` requires train40 (n=40), the mandatory B-A contrast;
-    ``mode="exploratory"`` allows any equal protocol training partition and is
-    never confirmatory. Both records must be planned (pre-registration check)
-    or both terminal. Any plan difference outside PAIR_ALLOWED_DIFFERENCES
-    raises PairingError naming field paths only. Terminal pairs report unequal
-    recorded budgets, missing evidence, failures and consequential deviations
-    as issues; a pair with issues is never certified.
+
+def check_ab_pair(a, b, mode="exploratory", split_manifest=None):
+    """Check that Arm A record ``a`` and Arm B record ``b`` declare compatible conditions.
+
+    This is a preflight compatibility check on unsigned records. It is not a
+    provenance, authorization or scientific gate and confers no confirmatory
+    eligibility. ``mode="primary"`` requires train40 (n=40), the B-A contrast
+    of plan v1.2; ``mode="exploratory"`` allows any equal protocol training
+    partition. Both records must be planned (pre-registration check) or both
+    terminal. Any plan difference outside PAIR_ALLOWED_DIFFERENCES raises
+    PairingError naming field paths only.
+
+    ``split_manifest`` is an optional ``(manifest_bytes, sidecar_bytes,
+    archive_sha256)`` triple from trusted private storage and the authorized
+    dataset record. Without it, cohort membership is unverified and reported
+    as an issue. Terminal pairs also report, as issues, failed runs, early
+    termination, budgets inconsistent with the declared schedule or between
+    arms, missing evidence, placeholder upstream identity and consequential
+    deviations. A pair with any issue is never a valid completed comparison.
     """
     if mode not in PAIR_MODES:
         raise PairingError("mode must be one of %s" % (list(PAIR_MODES),))
@@ -891,10 +954,21 @@ def check_ab_pair(a, b, mode="exploratory"):
     if errors:
         raise PairingError("; ".join(errors))
 
+    if split_manifest is not None:
+        if type(split_manifest) is not tuple or len(split_manifest) != 3:
+            raise PairingError("split_manifest must be (manifest_bytes, sidecar_bytes, "
+                               "archive_sha256)")
+        for name, rec in (("a", a), ("b", b)):
+            try:
+                verify_cohort(rec, *split_manifest)
+            except RunRecordValidationError:
+                raise PairingError("cohort verification failed for %s" % name) from None
+
     issues, notes, measured = [], [], []
-    if mode == "primary" and not ra["evaluation"]["policy_frozen"]:
-        issues.append("evaluation policy is not frozen (D28 requires freezing before final "
-                      "testing)")
+    if split_manifest is None:
+        issues.append("cohort membership not verified against a trusted split manifest")
+    if not ra["evaluation"]["policy_frozen"]:
+        notes.append("evaluation policy not yet frozen (D28: freeze before final testing)")
     for name, r in (("A", ra), ("B", rb)):
         for dv in r["deviations"]:
             (issues if dv["consequential"] else notes).append(
@@ -903,23 +977,24 @@ def check_ab_pair(a, b, mode="exploratory"):
                                           "declared non-consequential"))
     if lifecycle == "terminal":
         oa, ob = ra["outcome"], rb["outcome"]
-        for name, r in (("A", ra), ("B", rb)):
-            if r["record_status"] == "failed":
-                issues.append("%s run failed (%s)" % (name, r["failure_code"]))
+        issues.extend(_evidence_issues("A", ra) + _evidence_issues("B", rb))
         for k in OUTCOME_FIELDS:
-            na = {name: o[k]["unavailable"] for name, o in (("A", oa), ("B", ob))
-                  if not _observed(o[k])}
-            if na == {"A": "not_applicable", "B": "not_applicable"}:
-                notes.append("outcome.%s is not applicable to either run" % k)
-                continue
-            for name in sorted(na):
-                issues.append("missing evidence: %s outcome.%s is %s" % (name, k, na[name]))
+            for name, o in (("A", oa), ("B", ob)):
+                if _observed(o[k]):
+                    continue
+                reason = o[k]["unavailable"]
+                if reason == "not_applicable":   # validated: CPU-only GPU memory or no epochs
+                    notes.append("%s outcome.%s is not applicable" % (name, k))
+                else:
+                    issues.append("missing evidence: %s outcome.%s is %s" % (name, k, reason))
         for k in BUDGET_FIELDS:
             if _observed(oa[k]) and _observed(ob[k]) and oa[k]["value"] != ob[k]["value"]:
                 issues.append("unequal recorded training budget: outcome.%s" % k)
         for k in MEASURED_FIELDS:
             if _observed(oa[k]) and _observed(ob[k]) and oa[k]["value"] != ob[k]["value"]:
                 measured.append((k, oa[k]["value"], ob[k]["value"]))
+    else:
+        issues.extend(i for i in _evidence_issues("A", ra) + _evidence_issues("B", rb))
     valid = lifecycle == "terminal" and not issues
     return PairReport(
         mode=mode, lifecycle=lifecycle, a_run_id=ra["run_id"], b_run_id=rb["run_id"],
@@ -927,8 +1002,7 @@ def check_ab_pair(a, b, mode="exploratory"):
         training_partition=ra["data"]["training_partition"],
         n_train=len(ra["data"]["train_case_ids"]), issues=tuple(issues), notes=tuple(notes),
         measured_differences=tuple(measured), valid_completed_comparison=valid,
-        confirmatory_eligible=valid and mode == "primary"
-        and ra["protocol"]["purpose"] == "confirmatory")
+        primary_records_compatible=valid and mode == "primary")
 
 
 # --------------------------------------------------------------------------
@@ -1036,6 +1110,11 @@ def publish_run_record(parent, record):
     tmp = os.path.join(parent, ".%s.%s.tmp-%s" % (run_id, slot, secrets.token_hex(8)))
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC, 0o600)
+    except OSError as exc:
+        # Nothing was created by this attempt, so nothing is removed.
+        raise RunRecordWriteError("could not create a private temporary file: %s"
+                                  % exc.strerror) from None
+    try:
         try:
             view = memoryview(record.data)
             while view:
@@ -1141,6 +1220,7 @@ def read_run_lifecycle(parent, run_id):
 
 __all__ = [
     "ARMS", "ARM_CONTRACT", "BUDGET_FIELDS", "COMPLETED_REQUIRED", "CohortMismatchError",
+    "NOT_APPLICABLE_OUTCOME_FIELDS",
     "LifecycleError", "MAX_RECORD_BYTES", "OUTCOME_FIELDS", "OUTCOME_INT_BOUNDS",
     "PAIR_ALLOWED_DIFFERENCES", "PAIR_DISCLAIMER", "PAIR_MODES", "PLAN_SECTIONS", "PLAN_VERSION",
     "PairReport", "PairingError", "RUNS_VERSION", "RunManifestError", "RunRecord",

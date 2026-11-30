@@ -20,6 +20,7 @@ from bowelnca import synthetic as P1
 FP = hashlib.sha256(b"bowelnca-p8-synthetic-fixture").hexdigest()
 H = lambda s: hashlib.sha256(s.encode("ascii")).hexdigest()  # noqa: E731
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
+LICENSED = "0131eeb7282dd07651a59f336deaeddfbb1b53b7"
 
 
 # --------------------------------------------------------------------------
@@ -68,14 +69,14 @@ def training():
     }
 
 
-def plan(arm="A", run_id=None, partition="train40", purpose="synthetic"):
+def plan(arm="A", run_id=None, partition="train40", purpose="synthetic", pinned=False):
     stage = "synthetic" if purpose == "synthetic" else "4"
+    up = ({"name": "octreenca", "revision": LICENSED, "status": "pinned"} if pinned else
+          {"name": "octreenca", "revision": "PLACEHOLDER", "status": "placeholder"})
     return dict(
         run_id=run_id or "syn-%s-%s" % (arm.lower(), partition),
         protocol={"plan_version": "v1.2", "stage": stage, "purpose": purpose},
-        code={"repo_commit": COMMIT, "repo_tree_clean": True,
-              "upstream": [{"name": "octreenca", "revision": "PLACEHOLDER",
-                            "status": "placeholder"}]},
+        code={"repo_commit": COMMIT, "repo_tree_clean": True, "upstream": [up]},
         data=R.cohort_section(split_result(), partition, H("synthetic-archive")),
         environment=environment(), model=model(arm),
         pipeline={"preprocessing_version": "syn-pre/0", "preprocessing_config_sha256": H("pre"),
@@ -126,6 +127,17 @@ def rebuild(record, mutate):
     d.pop("schema_version")
     d.pop("plan_digest_sha256")
     return R.build_run_record(**d)
+
+
+def trusted():
+    res = split_result()
+    return (res.manifest_bytes(), res.sidecar_bytes(), H("synthetic-archive"))
+
+
+def full(arm, out=None, final="completed", partition="train40"):
+    """A terminal record with complete declared identity (pinned licensed upstream)."""
+    return lifecycle(arm, final=final, out=out, partition=partition, purpose="exploratory",
+                     pinned=True)[2]
 
 
 def raw(d):
@@ -248,9 +260,6 @@ def test_field_specific_integer_bounds():
         lifecycle(out=outcome(peak_system_memory_bytes=R.observed(2 ** 50 + 1)))
     with pytest.raises(R.RunRecordValidationError, match="parameter_count"):
         lifecycle(out=outcome(parameter_count=R.observed(0)))
-
-
-LICENSED = "0131eeb7282dd07651a59f336deaeddfbb1b53b7"
 
 
 def test_upstream_pinning_limited_to_licensed_revision():
@@ -376,7 +385,7 @@ def test_cohort_from_p7_result():
 def test_verify_cohort_against_manifest():
     res = split_result()
     rec = planned()
-    R.verify_cohort(rec, res.manifest_bytes(), res.sidecar_bytes())
+    R.verify_cohort(rec, *trusted())
     test_id = res.partitions["test52"][0]
 
     def swap(d):
@@ -385,10 +394,33 @@ def test_verify_cohort_against_manifest():
         ids.sort()
     swapped = rebuild(rec, swap)
     with pytest.raises(R.CohortMismatchError) as exc:
-        R.verify_cohort(swapped, res.manifest_bytes(), res.sidecar_bytes())
+        R.verify_cohort(swapped, *trusted())
     assert test_id not in str(exc.value)
-    with pytest.raises(R.CohortMismatchError, match="invalid"):
-        R.verify_cohort(rec, res.manifest_bytes(), b"0" * 64 + b"  splits.json\n")
+    with pytest.raises(R.CohortMismatchError, match="strict P7 validation"):
+        R.verify_cohort(rec, res.manifest_bytes(), b"0" * 64 + b"  splits.json\n",
+                        H("synthetic-archive"))
+    # The archive digest is checked against the caller's trusted value, not the record.
+    with pytest.raises(R.CohortMismatchError, match="archive_sha256"):
+        R.verify_cohort(rec, res.manifest_bytes(), res.sidecar_bytes(), H("authorized-archive"))
+    with pytest.raises(R.RunRecordValidationError):
+        R.verify_cohort(rec, res.manifest_bytes(), res.sidecar_bytes(), None)
+
+
+def test_verify_cohort_never_forwards_p7_error_text():
+    # A malformed but digest-consistent manifest: P7 names the case in its error.
+    res = split_result()
+    obj = res.manifest_object()
+    sentinel = obj["records"][0]["case_id"]
+    obj["records"][0]["stratum"] = "wrong-stratum"
+    manifest = S.canonical_json_bytes(obj)
+    sidecar = ("%s  splits.json\n" % hashlib.sha256(manifest).hexdigest()).encode("ascii")
+    with pytest.raises(S.SplitError) as p7:
+        S.validate_split_manifest(manifest, sidecar)
+    assert sentinel in str(p7.value)          # P7 itself is identifying here
+    with pytest.raises(R.CohortMismatchError) as exc:
+        R.verify_cohort(planned(), manifest, sidecar, H("synthetic-archive"))
+    assert sentinel not in str(exc.value)
+    assert exc.value.__cause__ is None and exc.value.__suppress_context__
 
 
 @pytest.mark.parametrize("mutate", [
@@ -439,46 +471,73 @@ def test_arm_contracts():
 def test_planned_pair_matches_before_compute():
     rep = R.check_ab_pair(planned("A"), planned("B"), mode="primary")
     assert rep.lifecycle == "planned" and rep.n_train == 40
-    assert not rep.valid_completed_comparison and not rep.confirmatory_eligible
+    assert not rep.valid_completed_comparison and not rep.primary_records_compatible
     assert "no execution evidence" in rep.summary and R.PAIR_DISCLAIMER in rep.summary
-    # Synthetic records are never confirmatory; the policy is not frozen.
-    assert any("not frozen" in i for i in rep.issues)
+    assert any("not yet frozen" in n for n in rep.notes)
+    assert any("placeholder" in i for i in rep.issues)
 
 
-def test_completed_pair_valid():
-    rep = R.check_ab_pair(lifecycle("A")[2], lifecycle("B", out=outcome(
-        parameter_count=R.observed(12345), wall_clock_ms=R.observed(200000)))[2])
+def test_completed_pair_valid_only_with_complete_identity_and_verified_cohort():
+    b_out = outcome(parameter_count=R.observed(12345), wall_clock_ms=R.observed(200000))
+    rep = R.check_ab_pair(full("A"), full("B", out=b_out), split_manifest=trusted())
     assert rep.mode == "exploratory" and rep.lifecycle == "terminal"
-    assert rep.valid_completed_comparison and not rep.confirmatory_eligible
+    assert rep.issues == () and rep.valid_completed_comparison
+    assert not rep.primary_records_compatible          # exploratory mode
     assert ("parameter_count", 12000, 12345) in rep.measured_differences
-    assert rep.issues == ()
     assert any("peak_gpu_memory_bytes is not applicable" in n for n in rep.notes)
+    # Without the trusted split manifest, membership is unverified.
+    rep = R.check_ab_pair(full("A"), full("B"))
+    assert rep.issues == ("cohort membership not verified against a trusted split manifest",)
+    assert not rep.valid_completed_comparison
+    # Synthetic placeholder records are incomplete declarations, never valid comparisons.
+    rep = R.check_ab_pair(lifecycle("A")[2], lifecycle("B")[2], split_manifest=trusted())
+    assert sum("placeholder" in i for i in rep.issues) == 2 and not rep.valid_completed_comparison
 
 
-def test_exploratory_pairing_any_equal_size_never_confirmatory():
+def test_primary_compatibility_is_narrow_and_not_eligibility():
+    rep = R.check_ab_pair(full("A"), full("B"), mode="primary", split_manifest=trusted())
+    assert rep.valid_completed_comparison and rep.primary_records_compatible
+    assert not hasattr(rep, "confirmatory_eligible")
+    assert "confers no confirmatory eligibility" in rep.disclaimer
+    # A frozen policy or a confirmatory purpose changes nothing here.
+    frozen = [rebuild(full(arm), lambda d: d["evaluation"].update(policy_frozen=True))
+              for arm in ("A", "B")]
+    rep2 = R.check_ab_pair(*frozen, mode="primary", split_manifest=trusted())
+    assert (rep2.valid_completed_comparison, rep2.primary_records_compatible) == (True, True)
+    assert rep2.notes == tuple(n for n in rep.notes if "not yet frozen" not in n)
+
+
+def test_cohort_verification_failure_in_pair_raises_without_ids():
+    res = split_result()
+    test_id = res.partitions["test52"][0]
+
+    def swap(d):
+        ids = d["data"]["train_case_ids"]
+        ids[0] = test_id
+        ids.sort()
+    a, b = rebuild(full("A"), swap), rebuild(full("B"), swap)
+    # Identical hand-edited cohorts pass structural pairing but are not verified...
+    rep = R.check_ab_pair(a, b)
+    assert not rep.valid_completed_comparison
+    # ...and fail against the trusted manifest.
+    with pytest.raises(R.PairingError, match="cohort verification failed") as exc:
+        R.check_ab_pair(a, b, split_manifest=trusted())
+    assert test_id not in str(exc.value)
+    with pytest.raises(R.PairingError):
+        R.check_ab_pair(full("A"), full("B"), split_manifest=trusted()[:2])
+
+
+def test_exploratory_pairing_any_equal_size():
     rep = R.check_ab_pair(planned("A", partition="train20"), planned("B", partition="train20"))
     assert rep.n_train == 20 and rep.training_partition == "train20"
+    rep = R.check_ab_pair(full("A", partition="train20"), full("B", partition="train20"),
+                          split_manifest=trusted())
+    assert rep.valid_completed_comparison and not rep.primary_records_compatible
     with pytest.raises(R.PairingError, match="train40"):
         R.check_ab_pair(planned("A", partition="train20"), planned("B", partition="train20"),
                         mode="primary")
     with pytest.raises(R.PairingError, match="data"):
         R.check_ab_pair(planned("A", partition="train20"), planned("B", partition="train30"))
-
-
-def _confirmatory(arm, out=None):
-    p = R.build_run_record(record_status="planned", status_time_utc="2026-11-30T01:00:00Z",
-                           **dict(plan(arm, purpose="confirmatory"),
-                                  evaluation=R.evaluation_section(arm, policy_frozen=True)))
-    r = R.advance(p, record_status="running", status_time_utc="2026-11-30T02:00:00Z")
-    return R.advance(r, record_status="completed", status_time_utc="2026-11-30T04:00:00Z",
-                     outcome=out or outcome(peak_gpu_memory_bytes=R.observed(2 ** 30)))
-
-
-def test_confirmatory_eligibility_requires_everything():
-    rep = R.check_ab_pair(_confirmatory("A"), _confirmatory("B"), mode="primary")
-    assert rep.valid_completed_comparison and rep.confirmatory_eligible
-    rep = R.check_ab_pair(_confirmatory("A"), _confirmatory("B"), mode="exploratory")
-    assert not rep.confirmatory_eligible
 
 
 @pytest.mark.parametrize("mutate", [
@@ -548,31 +607,72 @@ def test_pair_structural_errors(a, b, match):
 
 
 @pytest.mark.parametrize("b_out,match", [
-    (outcome(steps_completed=R.observed(900), checkpoint_selected_step=R.observed(900)),
-     "budget: outcome.steps_completed"),
+    (outcome(steps_completed=R.observed(900), samples_seen=R.observed(900),
+             checkpoint_selected_step=R.observed(900)), "budget: outcome.steps_completed"),
+    (outcome(steps_completed=R.observed(900), samples_seen=R.observed(900),
+             checkpoint_selected_step=R.observed(900)), "B stopped early"),
     (outcome(samples_seen=R.observed(999)), "budget: outcome.samples_seen"),
+    (outcome(samples_seen=R.observed(999)), "B outcome.samples_seen does not equal"),
     (outcome(epochs_completed=R.observed(24)), "budget: outcome.epochs_completed"),
+    (outcome(epochs_completed=R.observed(24)), "differs from training.planned_epochs"),
     (outcome(epochs_completed=R.unavailable("not_measured")), "missing evidence"),
-    (outcome(peak_gpu_memory_bytes=R.observed(2 ** 30)), "A outcome.peak_gpu_memory_bytes"),
+    (outcome(wall_clock_ms=R.unavailable("lost")), "missing evidence: B outcome.wall_clock_ms"),
 ])
 def test_completed_pair_issues_visible(b_out, match):
-    rep = R.check_ab_pair(lifecycle("A")[2], lifecycle("B", out=b_out)[2])
-    assert any(match in i for i in rep.issues)
-    assert not rep.valid_completed_comparison and not rep.confirmatory_eligible
+    rep = R.check_ab_pair(full("A"), full("B", out=b_out), split_manifest=trusted())
+    assert any(match in i for i in rep.issues), rep.issues
+    assert not rep.valid_completed_comparison and not rep.primary_records_compatible
     assert "issue" in rep.summary
 
 
+def test_both_runs_short_is_still_not_certified():
+    short = outcome(steps_completed=R.observed(10), samples_seen=R.observed(10),
+                    epochs_completed=R.observed(1), checkpoint_selected_step=R.observed(10))
+    rep = R.check_ab_pair(full("A", out=short), full("B", out=short), split_manifest=trusted())
+    assert sum("stopped early" in i for i in rep.issues) == 2
+    assert not rep.valid_completed_comparison
+
+
+@pytest.mark.parametrize("over,match", [
+    (dict(steps_completed=R.observed(0), samples_seen=R.observed(0),
+          checkpoint_selected_step=R.observed(0)), "at least one step"),
+    (dict(samples_seen=R.observed(0)), "at least one step"),
+    (dict(parameter_count=R.unavailable("not_applicable")), "parameter_count"),
+    (dict(checkpoint_selected_utc=R.unavailable("not_applicable")), "checkpoint_selected_utc"),
+    (dict(wall_clock_ms=R.unavailable("not_applicable")), "wall_clock_ms"),
+    (dict(peak_system_memory_bytes=R.unavailable("not_applicable")), "peak_system_memory"),
+    (dict(epochs_completed=R.unavailable("not_applicable")), "epochs_completed"),
+])
+def test_core_evidence_cannot_be_hidden(over, match):
+    with pytest.raises(R.RunRecordValidationError, match=match):
+        lifecycle(out=outcome(**over))
+
+
+def test_not_applicable_only_where_genuinely_inapplicable():
+    # GPU memory: allowed only for a declared CPU-only run.
+    gpu = lambda d: d["environment"].update(gpu_type=R.observed("synthetic-gpu"))  # noqa: E731
+    with pytest.raises(R.RunRecordValidationError, match="peak_gpu_memory_bytes"):
+        rebuild(lifecycle()[2], gpu)
+    # Epochs: not_applicable required when the sampler has no epoch concept.
+    no_ep = lambda d: d["training"].update(planned_epochs=None)  # noqa: E731
+    ok = rebuild(lifecycle()[2], lambda d: (no_ep(d), d["outcome"].update(
+        epochs_completed=R.unavailable("not_applicable"))))
+    assert ok.as_dict()["outcome"]["epochs_completed"] == {"unavailable": "not_applicable"}
+    with pytest.raises(R.RunRecordValidationError, match="planned_epochs"):
+        rebuild(lifecycle()[2], no_ep)
+
+
 def test_failed_run_and_consequential_deviation_block_certification():
-    rep = R.check_ab_pair(lifecycle("A")[2], lifecycle("B", final="failed")[2])
+    rep = R.check_ab_pair(full("A"), full("B", final="failed"), split_manifest=trusted())
     assert any("B run failed (oom)" in i for i in rep.issues)
     assert not rep.valid_completed_comparison
-    p = planned("B")
+    p = planned("B", purpose="exploratory", pinned=True)
     r = R.advance(p, record_status="running", status_time_utc="2026-11-30T02:00:00Z",
                   new_deviations=[{"code": "restart", "description": "resumed after crash",
                                    "consequential": True}])
     t = R.advance(r, record_status="completed", status_time_utc="2026-11-30T04:00:00Z",
                   outcome=outcome())
-    rep = R.check_ab_pair(lifecycle("A")[2], t)
+    rep = R.check_ab_pair(full("A"), t, split_manifest=trusted())
     assert any("consequential" in i for i in rep.issues) and not rep.valid_completed_comparison
 
 
@@ -694,6 +794,18 @@ def test_failure_before_commit_leaves_nothing(tmp_path, monkeypatch):
     with pytest.raises(R.RunRecordWriteError, match="failed"):
         R.publish_run_record(parent, planned())
     assert _listing(tmp_path) == []
+
+
+def test_temp_name_collision_never_removes_foreign_file(tmp_path, monkeypatch):
+    parent = str(tmp_path)
+    p = planned()
+    monkeypatch.setattr(R.secrets, "token_hex", lambda n: "0" * (2 * n))
+    foreign = tmp_path / (".%s.planned.tmp-%s" % (p.run_id, "0" * 16))
+    foreign.write_bytes(b"not ours")
+    with pytest.raises(R.RunRecordWriteError, match="temporary file"):
+        R.publish_run_record(parent, p)
+    assert foreign.read_bytes() == b"not ours"
+    assert _listing(tmp_path) == [foreign.name]
 
 
 def test_refuses_git_work_tree(tmp_path):
