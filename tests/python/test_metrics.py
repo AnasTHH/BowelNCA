@@ -1,9 +1,10 @@
-"""Acceptance tests for bowelnca.metrics (D19 package P4, issue #13, D26, D27).
+"""Acceptance tests for bowelnca.metrics (D19 package P4, issue #13, D26, D27, D33).
 
-Synthetic in-memory masks only. HD95 here follows the PROVISIONAL surface
-convention (D27 implementation detail pending scientific agreement); the
-tests pin that convention so any later change is deliberate and visible.
-Expected values are hand-calculated or come from ``p4_reference``.
+Synthetic in-memory masks only. HD95 follows the surface, distance and
+percentile convention accepted under D33; the tests pin it so any later
+change is deliberate and visible. The D33 empty-case, diagonal and
+aggregation rules are tested in ``test_hd95_amendment.py``. Expected values
+are hand-calculated or come from ``p4_reference``.
 """
 
 import math
@@ -75,7 +76,7 @@ def test_dice_hand_values():
 
 
 # --------------------------------------------------------------------------
-# 2. Boundary convention (provisional)
+# 2. Boundary convention (accepted under D33)
 # --------------------------------------------------------------------------
 
 def test_boundary_of_solid_cube_and_edge_voxels():
@@ -167,13 +168,16 @@ def test_hd95_is_max_of_directed_not_pooled():
     assert pooled == pytest.approx(3.5) and abs(h.value - pooled) > 0.1
 
 
-def test_hd95_empty_cases_not_computed_no_penalty():
+def test_hd95_empty_cases_d33():
+    """Empty prediction: worst-case diagonal; empty reference and both empty: unresolved (D33)."""
     z = np.zeros(ANISO.shape, dtype=bool)
     one = mask(ANISO.shape, [(1, 1, 1)])
-    for p, r, status in [(z, one, met.HD95_EMPTY_PREDICTION), (one, z, met.HD95_EMPTY_REFERENCE),
-                         (z, z, met.HD95_BOTH_EMPTY)]:
+    diagonal = met.worst_case_diagonal(ANISO)
+    for p, r, status, value in [(z, one, met.HD95_ASSIGNED_EMPTY_PREDICTION, diagonal),
+                                (one, z, met.HD95_EMPTY_REFERENCE, None),
+                                (z, z, met.HD95_BOTH_EMPTY, None)]:
         h = met.hd95(p, r, ANISO)
-        assert h.value is None and h.status == status
+        assert h.value == value and h.status == status and h.worst_case_diagonal == diagonal
         assert h.d95_prediction_to_reference is None and h.d95_reference_to_prediction is None
 
 
@@ -328,12 +332,14 @@ def test_summary_counts_and_denominators():
     ]
     s = met.summarize(cases)
     assert (s.n_cases, s.n_empty_prediction, s.n_empty_reference, s.n_both_empty) == (5, 2, 2, 1)
-    assert s.dice_denominator == 5 and s.hd95_denominator == 2 and s.hd95_not_computed == 3
+    assert (s.n_hd95_computed, s.n_hd95_assigned_worst_case, s.n_hd95_empty_reference,
+            s.n_hd95_both_empty) == (2, 1, 1, 1)
+    assert s.dice_denominator == 5 and s.hd95_denominator == 3 and s.hd95_unresolved_cases == 2
     assert [c.dice for c in s.cases] == [1.0, 0.0, 0.0, 1.0, 0.0]
-    assert [c.hd95 for c in s.cases][:3] == [None, None, None]
+    assert [c.hd95 for c in s.cases][:3] == [None, met.worst_case_diagonal(ANISO), None]
     assert s.cases[4].hd95 == pytest.approx(4.8, abs=1e-12)
     assert s.metrics_version == met.METRICS_VERSION
-    assert "provisional" in s.hd95_convention["status"]
+    assert s.hd95_convention["status"] == "provisional" and s.hd95_reporting_status == "provisional"
 
 
 def test_case_result_fields():

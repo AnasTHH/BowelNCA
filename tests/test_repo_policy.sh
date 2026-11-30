@@ -278,5 +278,25 @@ for c in 'accept|env/dev/requirements-dev.in|numpy==1.24.4' \
   expect "$want" "D19-R02/SEC-08 $path ($content)" "$dir"; extra=$((extra + 1))
 done
 
+# D33: the HD95 reference environment allowlist covers exactly two files.
+for c in 'accept|env/reference/requirements-hd95-reference.in|monai==1.6.1' \
+         'accept|env/reference/requirements-hd95-reference.lock|monai==1.6.1 --hash=sha256:00' \
+         'reject|env/reference/requirements-hd95-reference.txt|monai' \
+         'reject|env/reference/requirements-hd95-reference.json|{}' \
+         'reject|env/reference/requirements-hd95-reference.in.bak|monai' \
+         'reject|env/reference/requirements-hd95-reference.lock2|monai' \
+         'reject|env/reference/requirements-other.lock|monai' \
+         'reject|env/reference/README.md|x' \
+         'reject|env/reference/generate.py|x' \
+         'reject|env/reference/sub/requirements-hd95-reference.lock|monai' \
+         'reject|env/reference2/requirements-hd95-reference.lock|monai' \
+         'reject|env/requirements-hd95-reference.lock|monai' \
+         'reject|xenv/reference/requirements-hd95-reference.lock|monai'; do
+  want="${c%%|*}"; rest="${c#*|}"; path="${rest%%|*}"; content="${rest#*|}"
+  dir="$work/d33ref"; new_fixture_repo "$dir"; mkdir -p "$dir/$(dirname "$path")"
+  printf '%s\n' "$content" > "$dir/$path"; git -C "$dir" add -A
+  expect "$want" "D33 reference allowlist $path" "$dir"; extra=$((extra + 1))
+done
+
 if [ "$fail" -ne 0 ]; then exit 1; fi
 printf 'PASS: repository policy rejects all %d synthetic violations, the private-identifier cases and %d correction cases, and accepts clean content\n' "${#cases[@]}" "$extra"
