@@ -1,0 +1,19 @@
+# Stage 1B-2 synthetic GPU validation reference environment (issue #20, D18).
+# NOT a runtime, dev or CI dependency: used only for the one authorized G1 to G3
+# session of tests/reference/octreenca_1b_cpu_probe.py (docs/STAGE_1B_GPU_VALIDATION.md)
+# against a separate upstream checkout pinned at 0131eeb7282dd07651a59f336deaeddfbb1b53b7.
+#
+# CUDA 12.6 variant: CPython 3.11, Linux x86_64, NVIDIA driver supporting CUDA 12.6
+# (checked at G1 before any model code runs). Same four direct pins as the accepted
+# CPU lock, which stays unchanged; only the torch build differs. torch comes from the
+# official PyTorch cu126 index by exact URL and SHA-256; its NVIDIA runtime wheels and
+# every other package come from PyPI, all hash-pinned. A host whose driver needs a
+# different CUDA build needs a new lock and review. Lock with:
+#   uv pip compile --python-version 3.11 --python-platform x86_64-manylinux_2_28 \
+#     --generate-hashes --exclude-newer 2026-11-01T00:00:00Z --no-header \
+#     --index-url https://pypi.org/simple \
+#     env/reference/requirements-octreenca-1b-cu126.in -o env/reference/requirements-octreenca-1b-cu126.lock
+numpy==1.24.4
+scipy==1.15.3
+einops==0.8.1
+torch @ https://download.pytorch.org/whl/cu126/torch-2.14.1%2Bcu126-cp311-cp311-manylinux_2_28_x86_64.whl#sha256=acffcaa38f734dc04ba243d6192875a6ca185a2d2f19aac07fd16dc1aa7c926f
