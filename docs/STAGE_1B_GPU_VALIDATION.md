@@ -40,43 +40,63 @@ feasibility, and gives no basis for extrapolating real-data training cost or gen
 ## Stages (predeclared; each failure stops the session)
 
 **Environment checks, before any stage:**
-- the upstream checkout is at `0131eeb` and clean;
+- **actual identity of both checkouts**, verified by the harness itself:
+  - the BowelNCA checkout's HEAD equals the reviewed commit passed by the launcher, and the
+    upstream HEAD equals `0131eeb`;
+  - both trees are clean, including untracked and ignored files (no `sitecustomize.py` or
+    other override can sit beside the code), with no assume-unchanged or skip-worktree
+    entries;
+  - the harness, the CPU helpers and the lock are byte-identical to their HEAD blobs. Their
+    SHA-256 values are recorded, and the recorded commit is the one read from the checkout;
+  - the harness runs as `python -I -B`, and writes no bytecode, so the trees stay clean;
 - the installed versions equal the cu126 lock;
 - the optional CUDA extension is absent;
-- every upstream configuration key is present;
+- every upstream configuration key is present, for both the G2 and the G3 configuration;
 - both hierarchies (G2 and G3) are valid.
 
 ### G1: environment
 
-- `torch 2.14.1+cu126` and CUDA available. Record the device name, capability, total memory,
-  CUDA, cuDNN, driver version and CPU count.
+- **CPU memory check first, before any CUDA work** (see below).
+- `torch 2.14.1+cu126` (CUDA 12.6) and CUDA available. Record the device name, capability,
+  total memory, CUDA, cuDNN, driver version and CPU count.
 - TF32 disabled for both matmul and cuDNN. Throughout, all work is FP32.
 - **Independent numerical check:** a seeded 1024×1024 FP32 matmul on the GPU. Its relative
   Frobenius error against a float64 CPU reference must be at most 1e-4.
 - **Allocation check:** allocate and sum 256 MiB on the device.
-- **CPU memory check: effective limit, actually enforced.** This is the CPU-probe lesson. The
-  harness reads its own cgroup from `/proc/self/cgroup` and takes the minimum limit over that
-  cgroup and its ancestors (v2 `memory.max`, v1 `memory.limit_in_bytes`). It requires all of
-  the following:
-  - the limit is at most **8 GiB**;
-  - the cgroup's own usage counter observes this process (at least 64 MiB after CUDA
-    initialisation), which a configuration flag or an exit statistic cannot show;
-  - either no swap, or swap limited by the cgroup.
+- **CPU memory check: effective limit, actually applied to this process.** This is the
+  CPU-probe lesson. The harness:
+  - finds its memory controller from `/proc/self/cgroup` (v1, including hybrid hosts, or v2)
+    and the matching mount and mount root from `/proc/self/mountinfo`. Anything it cannot
+    map, or more than one candidate mount, fails closed;
+  - takes the minimum limit over its own cgroup and the visible ancestors (v2 `memory.max`,
+    v1 `memory.limit_in_bytes`) and requires it to be at most **8 GiB**;
+  - requires its own PID in that cgroup's `cgroup.procs`;
+  - touches a bounded **128 MiB** CPU allocation page by page and requires the cgroup's usage
+    counter (v2 `memory.current`, v1 `memory.usage_in_bytes`) to rise by at least half of it.
+    This shows that this process is accounted by the limiting controller, which a
+    configuration flag, a preexisting usage figure or an exit statistic cannot show. OOM is
+    never triggered on purpose;
+  - requires either no swap, or swap bounded by the cgroup (v2 `memory.swap.max` 0; v1
+    `memory.memsw.limit_in_bytes` at or below the memory limit).
 
-  Otherwise G1 fails and nothing else runs. On a scheduler, the job's memory request is that
-  cgroup. On a VM, the container's memory limit is. No host-wide swap change and no sudo on
-  shared machines.
+  Otherwise G1 fails and nothing else runs. Membership and the same effective limit are
+  **rechecked** at the start of G2, at the start of G3 and after G3 training; a change stops
+  the session. On a scheduler, the job's memory request is that cgroup. On a VM, the
+  container's memory limit is. Only the controller of the chosen host needs to be supported;
+  the host review confirms which. No host-wide swap change and no sudo on shared machines.
 
 ### G2: the accepted CPU recipe on CUDA
 
 - Configuration:
   - the reduced phantom and hierarchy from `docs/STAGE_1B_CPU_PROBE.md`;
-  - a fresh seed 42 and FP32;
+  - Python, NumPy and torch RNGs reset to seed 42; FP32;
   - 100 steps;
   - the same Adam settings.
 - Every step checks finite outputs, loss and parameters. Step 1 also checks finite, nonzero
   gradients at every level and that the update changed the parameters.
 - Bitwise parity with the CPU result is **not** expected (device RNG streams differ).
+- The deadline is checked after the final evaluation, before `final_budget` is recorded. The
+  step-time median is a proper median.
 - **PASS rule unchanged:** all checks pass, loss ratio ≤ 0.7, final Dice ≥ 0.5.
 - PARTIAL or FAIL **stops** the session. The evidence is still reported.
 
@@ -85,22 +105,26 @@ feasibility, and gives no basis for extrapolating real-data training cost or gen
 Only after a G2 PASS.
 
 - G2's model, optimizer and tensors are released, and the CUDA cache is emptied.
-- A fresh model is built (seed 42) with the upstream `train_prostate2.py` shape:
+- Python, NumPy and torch RNGs are reset to seed 42 again (upstream patch sampling uses
+  Python's `random`), and a fresh model is built with the upstream `train_prostate2.py` shape:
   - hierarchy 320×320×24 / 160×160×12 / 80×80×6 / 40×40×6 / 20×20×6, steps 10/10/10/10/20;
   - training patches 80×80×6, 80×80×6, none, none, none;
   - channel_n 16, hidden 64.
 - **Batch 3:** three phantoms with noise seeds 42, 43 and 44 (same geometry), stacked explicitly.
 - **50 updates**, with the same per-step and first-step checks as G2. There is no learning
   criterion.
-- **Training timing:** CUDA is synchronised around each step. The first **5** steps are warm-up
-  and excluded. Report the median and total of steps 6 to 50.
+- **Training timing:** CUDA is synchronised around each step. Step times are instrumented and
+  include the per-step guards. Report the total over all 50 steps, and, separately, the
+  steady-state total and median of steps 6 to 50 (the first **5** are warm-up).
 - **Training memory:** peak stats are reset at the start of G3. Report peak **allocated and
   reserved** CUDA memory, plus free and total device memory at the start.
 - **Inference:**
   - stats reset first; eval mode with `no_grad`;
   - batch 1 at the full volume (1×320×320×24×1);
-  - 1 warm-up pass, then 3 synchronised timed passes; report the median time and peak
-    allocated and reserved memory.
+  - 1 warm-up pass, then 3 synchronised timed passes. Each pass must return logits of the full
+    batch-1 volume shape (1×320×320×24×1) and be finite; report the passes completed, the three
+    times and their median, and peak allocated and reserved memory;
+  - the deadline is checked after every pass and at finalisation.
 - CUDA out-of-memory, a nonfinite value or the deadline is a **stop**. Nothing is retried at
   another size, batch, patch, precision or step count, and nothing is adapted after seeing
   memory or time.
@@ -114,13 +138,39 @@ Only after a G2 PASS.
 | FAIL | Anything else, including a stub use, an error, nonfinite evidence, or G3 running after a non-PASS G2 | 2 |
 | Refusal | A preflight check fails | 3 |
 
+**A claimed result must be substantiated by its own fields** (`assess`, used by both the
+harness and `verify`):
+- G1: the torch and CUDA build, device facts, the matmul error within 1e-4, the allocation
+  and TF32 checks, and the memory evidence above passing the same rule;
+- G2: 100 finite losses and step times, Dice in [0, 1], all eight checks, the loss ratio and
+  median recomputed from the recorded values, the memory recheck, and an outcome equal to the
+  accepted CPU rule applied to that record;
+- G3: the predeclared configuration, input shape and seed, 50 completed updates with 50
+  finite losses and step times, all checks, the timing summary recomputed from the step times,
+  consistent nonnegative device memory figures, both memory rechecks, and inference with the
+  full output shape, 4 completed passes, 3 timed values and their median;
+- the record: no stub use and no error, the pinned upstream commit, the verified checkout
+  identity and hashes, peak RSS at most 8 GiB and wall time at most 60 minutes.
+
+A bare `PASS`/`COMPLETE` label without these is FAIL, as is any wrong type, missing field or
+malformed structure.
+
 **Evidence handling:**
 - The harness decides the outcome once, writes it as strict JSON (exclusive create, mode 0600)
-  and exits from that same record.
-- `octreenca_1b_gpu_validation.py verify --evidence FILE --exit-status N` is the supervisor
-  check. It reads only a bounded regular file and recomputes the outcome from the recorded
-  stages.
-- Tracebacks go only to the private `--diag` file.
+  and exits from that same record. Losses and step times are recorded as they happen, so a
+  handled stop keeps the completed steps and the last CUDA peak memory figures; that never
+  turns partial work into COMPLETE.
+- `octreenca_1b_gpu_validation.py verify --evidence FILE --exit-status N --termination T
+  --wall-seconds S --expect-bowelnca-commit … --expect-harness-sha256 …
+  --expect-cpu-helpers-sha256 … --expect-lock-sha256 …` is the supervisor check. The host
+  supplies the termination (`exited`, or for example `timeout` or `oom-kill`) and its own wall
+  time; the supervisor computes the expected identities from the reviewed commit itself. It
+  reads only a bounded regular file (size checked on the bytes actually read), rejects
+  non-standard constants and numbers that overflow to infinity (such as `1e999`), recomputes
+  the outcome with `assess`, and reports FAIL for any mismatch, abnormal termination or wall
+  time over 60 minutes.
+- Tracebacks go only to the private `--diag` file. Before anything is published, the evidence
+  is summarised by hand into the report; no raw file is published.
 
 ## Bounds
 
@@ -143,6 +193,12 @@ Only after a G2 PASS.
 ## Execution (to be completed after host selection)
 
 The exact commands depend on the host, and are added and reviewed once the host is named.
+That review is mandatory before execution and covers: the 60-minute hard cap from billable
+start to teardown; on a cloud host, an all-in cost of at most USD 5 enforced by the
+provider (a spend alert alone is not a cap); no automatic retry; the actual GPU assignment
+and driver compatibility; no credentials or private mounts; network isolation after setup,
+or an explicitly approved institutional limitation; and a verified supervisor stop and
+cleanup.
 Either way the shape is:
 
 1. **Setup (network on):**
@@ -151,9 +207,11 @@ Either way the shape is:
      --only-binary=:all: -r env/reference/requirements-octreenca-1b-cu126.lock` and
      `pip check`.
 2. **Run (network off where possible), inside the memory-limited job or container:**
-   `python -I tests/reference/octreenca_1b_gpu_validation.py --upstream … --out … --diag …
-   --bowelnca-commit <sha>`.
-3. **`verify`** on the evidence. Copy out only the evidence JSON, then tear down.
+   `python -I -B tests/reference/octreenca_1b_gpu_validation.py --upstream … --out … --diag …
+   --bowelnca-commit <reviewed sha>`. The venv, `--out` and `--diag` are outside both
+   checkouts.
+3. **`verify`** on the evidence with the host's termination and wall time and the expected
+   identities. Copy out only the evidence JSON, then tear down.
 
 **Host-specific templates:**
 - **Institutional (preferred):** one batch job requesting 1 GPU, 4 CPUs, `--mem=8G` and a
