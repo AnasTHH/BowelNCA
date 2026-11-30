@@ -7,15 +7,15 @@ phase: Stage 1A (Xavier environment) plus D19 synthetic-only CPU development; St
 focus: D19 P8 run manifests (issue #19) in review; Stage 1B reproduction proposal now that the licensing record (D12/D17) is merged; D33 final HD95 rules (issue #15).
 next:
   - Prepare and review the Stage 1B reproduction proposal under D18 (licensing record D12/D17 merged)
-  - Stage 1A: fix the D22 smoke-test failure (CPU BLAS matmul returns NaN; GPU path correct) through a reviewed change and a new D22 execution reference (issue #7)
+  - Stage 1A: review the OpenBLAS mitigation (issue #7), then one owner-approved D22 re-run (first run failed on a CPU BLAS defect; GPU correct)
   - Review D19 P8 (issue #19, the last synthetic package) and the final D33 HD95 rules (issue #15); confirm the provisional D29 strata
 blockers:
-  - Stage 1A is blocked: the single authorized D22 run failed its CUDA smoke test and was rolled back (issue #7)
+  - Stage 1A is blocked: the single authorized D22 run failed its CUDA smoke test and was rolled back; OpenBLAS mitigation in review (issue #7)
   - Stage 1B also needs its reproduction proposal accepted plus separate compute and data permissions (D18)
-waiting_on: Anas (Stage 1A administration, P8 review)
+waiting_on: Anas (Stage 1A mitigation review and administration, P8 review)
 target: Stage 1B reproduction proposal, then the first valid model run
 updated: 2026-11-30
-updated_by: Claude (D19 P8 run manifests in review, issue #19; Anas to confirm)
+updated_by: Claude (D22 run failed on a CPU OpenBLAS defect; mitigation PR in review; Anas to confirm)
 ---
 
 ## Where we are
@@ -44,7 +44,7 @@ audit and split. D32 does not authorize Stage 2. Stage 2 entry conditions are no
 | Stage | State | Gate |
 | --- | --- | --- |
 | 0 Jetson inventory and toolchain proposal | done | Approved 2026-11-26 |
-| 1A Xavier environment | blocked: D21 and W2 done 2026-11-30; D22 run failed (CPU BLAS NaN), fix pending | Review before 1B |
+| 1A Xavier environment | blocked: D21 and W2 done 2026-11-30; first D22 run failed (CPU OpenBLAS defect), mitigation in review | Review before 1B |
 | 1B Upstream reproduction | planned | License record (D12/D17) merged; reproduction proposal, D18 environment, compute and data permissions |
 | 2 Data audit and patient-disjoint split | planned | Owner audit and split, approved by the scientific lead (D32) |
 | 3 GPU benchmark pilot | planned | Requires 1B and 2 |
