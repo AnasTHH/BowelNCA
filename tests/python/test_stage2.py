@@ -84,6 +84,14 @@ def build(audit=None, **kw):
     return S.build_real_split(B(audit or make_audit()), REC(**kw), allow_synthetic_audit=True)
 
 
+def TM(res, audit, rec=None):
+    return S.build_transfer_manifest(res, B(audit), rec or REC(), allow_synthetic_audit=True)
+
+
+def VT(root, data, sidecar, res, audit):
+    return S.verify_transfer_tree(root, data, sidecar, res, B(audit), REC(), allow_synthetic_audit=True)
+
+
 # --------------------------------------------------------------------------
 # P7 schema 2 and P8 compatibility
 # --------------------------------------------------------------------------
@@ -319,7 +327,7 @@ def test_decimal_spacing_conversion():
 def test_transfer_manifest_lists_exactly_development50():
     audit = make_audit()
     res = build(audit)
-    data, sidecar = S.build_transfer_manifest(res, B(audit))
+    data, sidecar = TM(res, audit)
     t = json.loads(data)
     assert t["schema_version"] == "bowelnca.transfer-manifest/1" and t["n_cases"] == 50
     dev = set(res.partitions["development50"])
@@ -343,10 +351,10 @@ def test_transfer_requires_the_bound_audit_and_a_real_split():
     other["findings"] = []
     other["tool_version"] = "bowelnca.audit/1.3.1"
     with pytest.raises(S.TransferError, match="bound"):
-        S.build_transfer_manifest(res, B(other))
+        TM(res, other)
     v1 = P7.make_splits(res.audit, policy=res.policy)
     with pytest.raises(S.TransferError, match="schema-2"):
-        S.build_transfer_manifest(v1, B(audit))
+        TM(v1, audit)
 
 
 def test_transfer_refuses_digest_drift_and_unsafe_paths():
@@ -359,13 +367,13 @@ def test_transfer_refuses_digest_drift_and_unsafe_paths():
     res2 = build(bad)
     assert dev in res2.partitions["development50"]   # allocation does not depend on digests
     with pytest.raises(S.TransferError, match="digest"):
-        S.build_transfer_manifest(res2, B(bad))
+        TM(res2, bad)
     assert not S._safe_relpath("../x") and not S._safe_relpath("/abs") and not S._safe_relpath("a//b")
     assert not S._safe_relpath("a/./b") and not S._safe_relpath("a\\b") and S._safe_relpath("a/b.nii.gz")
 
 
 def _deliver(tmp_path, audit, res, mutate=None):
-    data, _ = S.build_transfer_manifest(res, B(audit))
+    data, _ = TM(res, audit)
     root = tmp_path / "delivered"
     for f in json.loads(data)["files"]:
         p = root / f["path"]
@@ -377,37 +385,225 @@ def _deliver(tmp_path, audit, res, mutate=None):
 def test_verify_transfer_tree(tmp_path, monkeypatch):
     audit = make_audit()
     res = build(audit)
-    data, sidecar = S.build_transfer_manifest(res, B(audit))
+    data, sidecar = TM(res, audit)
     root = _deliver(tmp_path, audit, res)
     # The synthetic digests are H("img%d"); make the delivered contents hash to them.
     want = {f["path"]: f["sha256"] for f in json.loads(data)["files"]}
-    monkeypatch.setattr(S, "_hash_regular", lambda p: want[os.path.relpath(p, root)])
-    assert S.verify_transfer_tree(root, data, sidecar, res, B(audit)) == 100
+    monkeypatch.setattr(S, "_hash_regular", lambda p: want.get(os.path.relpath(p, root), H("other")))
+    assert VT(root, data, sidecar, res, audit) == 100
     # Extra file, missing file, symlink, digest difference, foreign manifest.
     extra = os.path.join(root, "labels", "extra.nii.gz")
     open(extra, "wb").close()
     with pytest.raises(S.TransferMismatchError, match="0 missing, 1 extra"):
-        S.verify_transfer_tree(root, data, sidecar, res, B(audit))
+        VT(root, data, sidecar, res, audit)
     os.remove(extra)
     victim = os.path.join(root, *sorted(want)[0].split("/"))
     os.remove(victim)
     os.symlink("/etc/hostname", victim)
     with pytest.raises(S.TransferMismatchError, match="symlink"):
-        S.verify_transfer_tree(root, data, sidecar, res, B(audit))
+        VT(root, data, sidecar, res, audit)
     os.remove(victim)
     with pytest.raises(S.TransferMismatchError, match="1 missing"):
-        S.verify_transfer_tree(root, data, sidecar, res, B(audit))
+        VT(root, data, sidecar, res, audit)
     open(victim, "wb").close()
     monkeypatch.setattr(S, "_hash_regular", lambda p: H("tampered"))
     with pytest.raises(S.TransferMismatchError, match="100 delivered file"):
-        S.verify_transfer_tree(root, data, sidecar, res, B(audit))
+        VT(root, data, sidecar, res, audit)
     t = json.loads(data)
     t["files"] = t["files"][:-1]
     forged = P7.canonical_json_bytes(t)
     with pytest.raises(S.TransferMismatchError, match="trusted"):
-        S.verify_transfer_tree(root, forged, sidecar, res, B(audit))
+        VT(root, forged, sidecar, res, audit)
     with pytest.raises(S.TransferMismatchError, match="normalized"):
-        S.verify_transfer_tree(root + "/", data, sidecar, res, B(audit))
+        VT(root + "/", data, sidecar, res, audit)
+
+
+# --------------------------------------------------------------------------
+# Review round 1: re-derivation, fail-closed traversal, two-sided check
+# --------------------------------------------------------------------------
+
+
+def test_transfer_refuses_direct_p7_split_bound_to_a_blocked_audit():
+    audit = make_audit()
+    res = build(audit)
+    blocked = copy.deepcopy(audit)
+    blocked["status"] = "blocked"
+    source = dict(res.source, dataset_audit_sha256=hashlib.sha256(B(blocked)).hexdigest())
+    direct = P7.make_splits(res.audit, policy=res.policy, source=source)
+    P7.validate_split_manifest(direct.manifest_bytes(), direct.sidecar_bytes())   # P7 replays it
+    with pytest.raises(S.TransferError, match="blocked"):
+        TM(direct, blocked)
+    with pytest.raises(S.TransferError, match="blocked"):
+        S.verify_transfer_tree("/nonexistent", b"", b"", direct, B(blocked), REC(),
+                               allow_synthetic_audit=True)
+
+
+def test_transfer_refuses_replayable_split_with_inconsistent_canonical_choice():
+    audit = make_audit()
+    res = build(audit)
+    swapped = []
+    for r in res.audit.records:
+        if r.case_id == "1":
+            r = P7.CaseRecord(case_id="1", patient_id=r.patient_id, duplicate_group=r.duplicate_group,
+                              status="excluded", canonical_case_id="2",
+                              in_plane_spacing_mm=r.in_plane_spacing_mm)
+        elif r.case_id == "2":
+            r = P7.CaseRecord(case_id="2", patient_id=r.patient_id, duplicate_group=r.duplicate_group,
+                              status="canonical", canonical_case_id=None,
+                              in_plane_spacing_mm=r.in_plane_spacing_mm)
+        swapped.append(r)
+    alt_audit = P7.SplitAudit(dataset_version=res.audit.dataset_version,
+                              source_fingerprint_sha256=res.audit.source_fingerprint_sha256,
+                              audit_verified=True, records=tuple(swapped))
+    alt = P7.make_splits(alt_audit, policy=res.policy, source=dict(res.source))
+    P7.validate_split_manifest(alt.manifest_bytes(), alt.sidecar_bytes())       # claims lowest ID
+    with pytest.raises(S.TransferError, match="re-derived"):
+        TM(alt, audit)
+    # A different reconciliation than the one the split came from is refused too.
+    with pytest.raises(S.TransferError, match="re-derived"):
+        TM(res, audit, REC(reference="recon-2"))
+    # A split made under another policy needs that policy stated explicitly.
+    other_policy = P7.StratumPolicy(min_stratum_size=4)
+    res4 = S.build_real_split(B(audit), REC(), policy=other_policy, allow_synthetic_audit=True)
+    with pytest.raises(S.TransferError, match="re-derived"):
+        TM(res4, audit)
+    assert S.build_transfer_manifest(res4, B(audit), REC(), policy=other_policy,
+                                     allow_synthetic_audit=True)
+
+
+def _deliver_real(tmp_path, data):
+    """Write the listed files with contents whose SHA-256 equals the synthetic digests."""
+    root = tmp_path / "delivered"
+    for f in json.loads(data)["files"]:
+        p = root / f["path"]
+        p.parent.mkdir(parents=True, exist_ok=True)
+        num = f["path"].split("/")[1].split(".")[0]
+        p.write_bytes(("img%s" if f["role"] == "image" else "lab%s").encode("ascii") % num.encode())
+    return str(root)
+
+
+def test_traversal_error_fails_closed_without_naming_paths(tmp_path, monkeypatch):
+    audit = make_audit()
+    res = build(audit)
+    data, sidecar = TM(res, audit)
+    root = _deliver_real(tmp_path, data)
+    assert VT(root, data, sidecar, res, audit) == 100
+    hidden = os.path.join(root, "labels", "unreadable")
+    os.mkdir(hidden)
+    open(os.path.join(hidden, "extra.nii.gz"), "wb").close()
+    real_scandir = os.scandir
+
+    def scandir(path):
+        if os.path.basename(path) == "unreadable":
+            raise PermissionError(13, "Permission denied", path)
+        return real_scandir(path)
+
+    monkeypatch.setattr(S.os, "scandir", scandir)
+    with pytest.raises(S.TransferMismatchError, match="could not be fully traversed") as e:
+        VT(root, data, sidecar, res, audit)
+    assert "unreadable" not in str(e.value) and root not in str(e.value)
+    with pytest.raises(S.TransferMismatchError, match="could not be fully traversed"):
+        S.measure_delivered_tree(root)
+    monkeypatch.setattr(S.os, "scandir", real_scandir)
+    with pytest.raises(S.TransferMismatchError, match="0 missing, 1 extra"):
+        VT(root, data, sidecar, res, audit)
+
+
+def test_unreadable_directory_fails_closed(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("permission bits do not restrict root")
+    d = tmp_path / "t"
+    (d / "sub").mkdir(parents=True)
+    (d / "sub" / "x").write_bytes(b"x")
+    os.chmod(str(d / "sub"), 0)
+    try:
+        with pytest.raises(S.TransferMismatchError, match="could not be fully traversed"):
+            S.measure_delivered_tree(str(d))
+    finally:
+        os.chmod(str(d / "sub"), 0o700)
+
+
+def test_measurement_refuses_special_entries_and_unsafe_names(tmp_path):
+    d = tmp_path / "t"
+    d.mkdir()
+    os.mkfifo(str(d / "fifo"))
+    with pytest.raises(S.TransferMismatchError, match="special"):
+        S.measure_delivered_tree(str(d))
+    os.remove(str(d / "fifo"))
+    (d / "a b").write_bytes(b"x")
+    with pytest.raises(S.TransferMismatchError, match="unsafe name"):
+        S.measure_delivered_tree(str(d))
+    os.remove(str(d / "a b"))
+    os.symlink(str(tmp_path), str(d / "dirlink"))
+    with pytest.raises(S.TransferMismatchError, match="symlink"):
+        S.measure_delivered_tree(str(d))
+
+
+def test_destination_measurement_needs_only_the_tree(tmp_path):
+    """The destination process gets the delivered tree path and nothing else."""
+    import subprocess
+    import sys
+    audit = make_audit()
+    res = build(audit)
+    data, sidecar = TM(res, audit)
+    root = _deliver_real(tmp_path, data)
+    src = os.path.dirname(os.path.dirname(os.path.abspath(S.__file__)))
+    work = tmp_path / "destination-cwd"
+    work.mkdir()
+    proc = subprocess.run([sys.executable, "-I", "-c",
+                           "import sys; sys.path.insert(0, sys.argv[1]); "
+                           "from bowelnca import stage2; sys.exit(stage2.main(sys.argv[2:]))",
+                           src, "measure-tree", root],
+                          cwd=str(work), env={}, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.returncode == 0, proc.stderr
+    evidence = proc.stdout
+    assert evidence == S.measure_delivered_tree(root)
+    # The evidence holds no restricted digest, test path, alias, alternate or case identity.
+    for secret in (res.source["dataset_audit_sha256"], res.audit.source_fingerprint_sha256,
+                   hashlib.sha256(res.manifest_bytes()).hexdigest()):
+        assert secret.encode() not in evidence
+    ev = json.loads(evidence)
+    assert set(ev) == {"schema_version", "tool_version", "n_files", "files"} and ev["n_files"] == 100
+    assert all(set(f) == {"path", "sha256"} for f in ev["files"])
+    test_paths = {"%s/%s.nii.gz" % (k, c) for c in res.partitions["test52"] for k in ("images", "labels")}
+    assert not {f["path"] for f in ev["files"]} & test_paths
+    # Restricted side: engineering comparison, then operational acceptance.
+    assert S.compare_transfer_evidence(evidence, data, sidecar) == 100
+    approval = S.OwnerTransferApproval(reference="approval-1",
+                                       frozen_split_sha256=hashlib.sha256(res.manifest_bytes()).hexdigest(),
+                                       authorized_transfer_sha256=hashlib.sha256(data).hexdigest())
+    assert S.accept_transfer_evidence(evidence, data, sidecar, approval, allow_synthetic_audit=True) == 100
+    with pytest.raises(S.TransferMismatchError, match="synthetic"):
+        S.accept_transfer_evidence(evidence, data, sidecar, approval)
+    with pytest.raises(S.TransferMismatchError, match="recorded approval"):
+        S.accept_transfer_evidence(evidence, data, sidecar, None, allow_synthetic_audit=True)
+    for kw, msg in (({"authorized_transfer_sha256": H("other")}, "authorized"),
+                    ({"frozen_split_sha256": H("other")}, "frozen")):
+        other = S.OwnerTransferApproval(**dict(dataclasses_asdict(approval), **kw))
+        with pytest.raises(S.TransferMismatchError, match=msg):
+            S.accept_transfer_evidence(evidence, data, sidecar, other, allow_synthetic_audit=True)
+    with pytest.raises(S.TransferError):
+        S.OwnerTransferApproval(reference="approval-1", frozen_split_sha256="x", authorized_transfer_sha256="y")
+    # Tampered evidence: an extra file, a digest change, non-canonical bytes.
+    extra = dict(ev, n_files=101, files=sorted(ev["files"] + [{"path": "zz/extra", "sha256": H("x")}],
+                                               key=lambda f: f["path"]))
+    with pytest.raises(S.TransferMismatchError, match="0 missing, 1 extra"):
+        S.compare_transfer_evidence(P7.canonical_json_bytes(extra), data, sidecar)
+    changed = copy.deepcopy(ev)
+    changed["files"][0]["sha256"] = H("changed")
+    with pytest.raises(S.TransferMismatchError, match="1 delivered file"):
+        S.compare_transfer_evidence(P7.canonical_json_bytes(changed), data, sidecar)
+    with pytest.raises(S.TransferMismatchError, match="non-canonical"):
+        S.compare_transfer_evidence(evidence + b" ", data, sidecar)
+    with pytest.raises(S.TransferMismatchError, match="sidecar"):
+        S.compare_transfer_evidence(evidence, data, sidecar.replace(b"a", b"b", 1))
+    assert S.main(["measure-tree"]) == 2
+    assert S.main(["measure-tree", root + "/"]) == 1
+
+
+def dataclasses_asdict(obj):
+    import dataclasses
+    return dataclasses.asdict(obj)
 
 
 def test_real_file_hashing_is_regular_only(tmp_path):
@@ -425,7 +621,7 @@ def test_real_file_hashing_is_regular_only(tmp_path):
 def test_publish_and_read_transfer_manifest(tmp_path):
     audit = make_audit()
     res = build(audit)
-    data, sidecar = S.build_transfer_manifest(res, B(audit))
+    data, sidecar = TM(res, audit)
     out = tmp_path / "private"
     out.mkdir()
     final = S.publish_transfer_manifest(str(out), "t1", data, sidecar)

@@ -10,14 +10,21 @@ Issue #29. Standard library only. Three pieces:
    unreconciled duplicate groups or candidates, and cases whose geometry or
    image-label alignment is not verified. It never infers a patient, never
    chooses a canonical scan and never forces a count.
-2. ``build_transfer_manifest(split, audit_bytes)`` lists exactly the 50
-   development cases (image and label per case, role, relative path and
-   SHA-256 from the audit's extraction record). Test cases, alternate
-   labels, duplicate aliases and ignored files are refused by construction
-   and checked again.
-3. ``verify_transfer_tree(root, ...)`` checks a delivered tree against a
-   transfer manifest that it first rebuilds from the trusted private split
-   and audit: exact file set, regular files only, no symlinks, digests equal.
+2. ``build_transfer_manifest(split, audit_bytes, reconciliation, ...)``
+   first re-derives the split from the trusted audit and reconciliation (all
+   builder gates, so a blocked audit is refused on every entry point) and
+   requires byte equality, then lists exactly the 50 development cases
+   (image and label per case, role, relative path and SHA-256 from the
+   audit's extraction record). Test cases, alternate labels, duplicate
+   aliases and ignored files are refused by construction and checked again.
+   The manifest is a draft until the owner records approval.
+3. Two-sided delivery check that keeps private inputs off the Xavier:
+   ``measure_delivered_tree(root)`` runs at the destination with only the
+   delivered tree and returns path and digest evidence (fail closed on any
+   traversal error); ``compare_transfer_evidence`` (engineering check) and
+   ``accept_transfer_evidence`` (operational, bound to the owner-recorded
+   frozen split and authorized transfer digests) run in restricted storage.
+   ``verify_transfer_tree`` combines both for restricted-side staging.
 
 Everything here is provisional (D29 strata, allocation, canonical rule and
 identity rule need recorded scientific approval) and private (D31): real
@@ -47,10 +54,15 @@ DATASET_AUDIT_SCHEMA = _splits.SOURCE_DATASET_AUDIT_SCHEMA
 TRANSFER_PARTITION = "development50"
 TRANSFER_FILE = "transfer.json"
 TRANSFER_SIDECAR = TRANSFER_FILE + ".sha256"
+EVIDENCE_SCHEMA_VERSION = "bowelnca.transfer-evidence/1"
+TRANSFER_DRAFT_STATUS = ("draft: operational use needs the owner-recorded frozen split and "
+                         "authorized transfer digests (S2-4, S2-5)")
+MAX_EVIDENCE_ENTRIES = 10000
 TRANSFER_NOTES = types.MappingProxyType({
     "scope": "exactly the development50 image and label files; test cases, alternate labels, "
              "duplicate aliases and ignored files are never listed",
-    "binding": "split manifest and dataset audit SHA-256; internal consistency, not provenance",
+    "binding": "split re-derived from the trusted audit and reconciliation; split manifest and "
+               "dataset audit SHA-256; internal consistency, not provenance",
     "status": "provisional until the split is approved and frozen (D29, D32)",
 })
 #: Reported quantities from the dataset audit that the reconciliation may except.
@@ -365,20 +377,41 @@ def _require_real_split(split):
         raise TransferError("a schema-2 (real) SplitResult is required")
 
 
-def build_transfer_manifest(split, audit_bytes):
-    """Canonical transfer-manifest bytes and sidecar for exactly development50.
+def _rederive_split(split, audit_bytes, reconciliation, policy, allow_synthetic_audit):
+    """Re-derive the split from the trusted audit and reconciliation; require byte equality.
 
-    The audit bytes must be the ones the split is bound to. Every listed path
-    and digest comes from the audit's extraction record and case facts.
+    Every audit gate of ``build_real_split`` applies here too, whatever path
+    produced ``split`` (a schema-2 split built directly with P7 is not trusted).
     """
     _require_real_split(split)
     if type(audit_bytes) is not bytes or \
             hashlib.sha256(audit_bytes).hexdigest() != split.source["dataset_audit_sha256"]:
         raise TransferError("the dataset audit is not the one this split is bound to")
     try:
-        audit = parse_dataset_audit(audit_bytes)
+        expected = build_real_split(audit_bytes, reconciliation, policy=policy,
+                                    allow_synthetic_audit=allow_synthetic_audit)
     except ReconciliationError as exc:
-        raise TransferError(str(exc))
+        raise TransferError("the trusted audit and reconciliation do not yield a split: %s" % exc)
+    if expected.manifest_bytes() != split.manifest_bytes():
+        raise TransferError("the split differs from the one re-derived from the trusted audit and "
+                            "reconciliation")
+    return expected
+
+
+def build_transfer_manifest(split, audit_bytes, reconciliation, policy=None,
+                            allow_synthetic_audit=False):
+    """Canonical draft transfer-manifest bytes and sidecar for exactly development50.
+
+    Restricted side only. The split is first re-derived from ``audit_bytes``
+    and ``reconciliation`` (all ``build_real_split`` gates, including the
+    blocked-audit refusal) and must be byte-identical; a split that P7 can
+    replay but that does not follow from the audit and reconciliation is
+    refused. Every listed path and digest comes from the audit's extraction
+    record and case facts. The result is a draft: operational acceptance
+    needs the owner's recorded approval (``accept_transfer_evidence``).
+    """
+    split = _rederive_split(split, audit_bytes, reconciliation, policy, allow_synthetic_audit)
+    audit = parse_dataset_audit(audit_bytes)
     extracted = audit["archive"]["extracted_files"]
     cases = {c["case_id"]: c for c in audit["cases"]}
     dev = list(split.partitions[TRANSFER_PARTITION])
@@ -418,10 +451,12 @@ def build_transfer_manifest(split, audit_bytes):
     obj = {
         "schema_version": TRANSFER_SCHEMA_VERSION,
         "tool_version": STAGE2_VERSION,
+        "status": TRANSFER_DRAFT_STATUS,
         "partition": TRANSFER_PARTITION,
         "n_cases": len(dev),
         "split_manifest_sha256": hashlib.sha256(split.manifest_bytes()).hexdigest(),
         "dataset_audit_sha256": split.source["dataset_audit_sha256"],
+        "dataset_audit_data_class": split.source["dataset_audit_data_class"],
         "archive_sha256": split.audit.source_fingerprint_sha256,
         "files": files,
         "notes": dict(TRANSFER_NOTES),
@@ -447,46 +482,186 @@ def _hash_regular(path):
         os.close(fd)
 
 
-def verify_transfer_tree(root, transfer_bytes, transfer_sidecar, trusted_split, trusted_audit_bytes):
-    """Verify a delivered tree against the trusted split and audit.
+# --------------------------------------------------------------------------
+# Destination-side measurement and restricted-side comparison
+# --------------------------------------------------------------------------
 
-    The transfer manifest is first rebuilt from ``trusted_split`` and
-    ``trusted_audit_bytes`` (from private storage, never from the delivery)
-    and must equal ``transfer_bytes`` and its sidecar. The tree under
-    ``root`` must then hold exactly the listed files as regular files (no
-    symlinks, no extra files or special files), each with the listed digest.
-    Messages report counts only, never identifiers or paths. Returns the
-    number of verified files.
+def _inventory(root):
+    """Relative paths of every regular file under ``root``; fails closed.
+
+    Any traversal or stat error (an unreadable nested directory included), a
+    symlink, a special file or an unsafe name refuses the whole tree.
+    Messages never name a path.
     """
-    expected, expected_sidecar = build_transfer_manifest(trusted_split, trusted_audit_bytes)
-    if transfer_bytes != expected or transfer_sidecar != expected_sidecar:
-        raise TransferMismatchError("transfer manifest differs from the trusted split and audit")
     if type(root) is not str or os.path.normpath(root) != root or os.path.islink(root) \
             or not os.path.isdir(root):
         raise TransferMismatchError("root must be a normalized real directory")
-    files = json.loads(expected.decode("ascii"))["files"]
-    want = {f["path"]: f["sha256"] for f in files}
-    found = set()
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        for n in dirnames + filenames:
-            mode = os.lstat(os.path.join(dirpath, n)).st_mode
-            if stat.S_ISLNK(mode) or (n in filenames and not stat.S_ISREG(mode)):
-                raise TransferMismatchError("delivered tree holds a symlink or special file")
-        for n in filenames:
-            found.add(os.path.relpath(os.path.join(dirpath, n), root).replace(os.sep, "/"))
-    if found != set(want):
-        raise TransferMismatchError("delivered file set differs: %d missing, %d extra"
-                                    % (len(set(want) - found), len(found - set(want))))
-    bad = 0
-    for path, digest in want.items():
+    found = []
+    pending = [""]
+    try:
+        while pending:
+            rel = pending.pop()
+            with os.scandir(os.path.join(root, *rel.split("/")) if rel else root) as it:
+                entries = list(it)
+            for e in entries:
+                if type(e.name) is not str or not _COMPONENT_RE.match(e.name) or e.name in (".", ".."):
+                    raise TransferMismatchError("delivered tree holds an unsafe name")
+                mode = e.stat(follow_symlinks=False).st_mode
+                r = e.name if not rel else rel + "/" + e.name
+                if stat.S_ISDIR(mode):
+                    pending.append(r)
+                elif stat.S_ISREG(mode):
+                    found.append(r)
+                else:
+                    raise TransferMismatchError("delivered tree holds a symlink or special file")
+                if len(found) + len(pending) > MAX_EVIDENCE_ENTRIES:
+                    raise TransferMismatchError("delivered tree has more than %d entries"
+                                                % MAX_EVIDENCE_ENTRIES)
+    except OSError as exc:
+        raise TransferMismatchError("delivered tree could not be fully traversed (%s)"
+                                    % exc.__class__.__name__)
+    return sorted(found)
+
+
+def measure_delivered_tree(root):
+    """Destination side: canonical evidence bytes for the tree under ``root``.
+
+    Needs nothing but the delivered tree: no audit, split, transfer manifest
+    or restricted digest. Lists every regular file's relative path and
+    SHA-256 (no-follow opens). Fails closed on any traversal, stat or read
+    error, symlink, special file or unsafe name. The evidence is carried back
+    to restricted storage and compared there (``compare_transfer_evidence``).
+    """
+    files = []
+    for rel in _inventory(root):
         try:
-            if _hash_regular(os.path.join(root, *path.split("/"))) != digest:
-                bad += 1
-        except OSError:
-            bad += 1
+            digest = _hash_regular(os.path.join(root, *rel.split("/")))
+        except OSError as exc:
+            raise TransferMismatchError("a delivered file could not be read (%s)"
+                                        % exc.__class__.__name__)
+        files.append({"path": rel, "sha256": digest})
+    return _splits.canonical_json_bytes({
+        "schema_version": EVIDENCE_SCHEMA_VERSION,
+        "tool_version": STAGE2_VERSION,
+        "n_files": len(files),
+        "files": files,
+    })
+
+
+def _parse_evidence(evidence_bytes):
+    if type(evidence_bytes) is not bytes or len(evidence_bytes) > MAX_TRANSFER_BYTES:
+        raise TransferMismatchError("evidence must be bounded bytes")
+    try:
+        obj = json.loads(evidence_bytes.decode("ascii"), object_pairs_hook=_no_duplicate_keys,
+                         parse_constant=_reject_constant)
+    except (UnicodeDecodeError, ValueError):
+        raise TransferMismatchError("evidence is not strict JSON")
+    if type(obj) is not dict or set(obj) != {"schema_version", "tool_version", "n_files", "files"} \
+            or obj["schema_version"] != EVIDENCE_SCHEMA_VERSION \
+            or _splits.canonical_json_bytes(obj) != evidence_bytes:
+        raise TransferMismatchError("unsupported or non-canonical evidence")
+    files = obj["files"]
+    if type(files) is not list or type(obj["n_files"]) is not int or obj["n_files"] != len(files):
+        raise TransferMismatchError("evidence file list is malformed")
+    out = {}
+    for f in files:
+        if type(f) is not dict or set(f) != {"path", "sha256"} or not _safe_relpath(f["path"]) \
+                or type(f["sha256"]) is not str or not _HEX64_RE.match(f["sha256"]) \
+                or f["path"] in out:
+            raise TransferMismatchError("evidence file entry is malformed")
+        out[f["path"]] = f["sha256"]
+    if list(out) != sorted(out):
+        raise TransferMismatchError("evidence file list is not sorted")
+    return out
+
+
+def compare_transfer_evidence(evidence_bytes, transfer_bytes, transfer_sidecar):
+    """Restricted side: compare destination evidence with a transfer manifest.
+
+    The delivered set must equal the listed set exactly, with equal digests.
+    Engineering check of a draft only; it is not operational acceptance.
+    Messages report counts only. Returns the number of matching files.
+    """
+    try:
+        t = _check_pair(transfer_bytes, transfer_sidecar)
+    except TransferError as exc:
+        raise TransferMismatchError(str(exc))
+    want = {f["path"]: f["sha256"] for f in t["files"]}
+    got = _parse_evidence(evidence_bytes)
+    if set(got) != set(want):
+        raise TransferMismatchError("delivered file set differs: %d missing, %d extra"
+                                    % (len(set(want) - set(got)), len(set(got) - set(want))))
+    bad = sum(1 for p in want if got[p] != want[p])
     if bad:
-        raise TransferMismatchError("%d delivered file(s) differ or are unreadable" % bad)
+        raise TransferMismatchError("%d delivered file(s) differ" % bad)
     return len(want)
+
+
+@dataclasses.dataclass(frozen=True)
+class OwnerTransferApproval:
+    """Digests the owner records in the private approval record after sign-off.
+
+    ``frozen_split_sha256`` is the frozen split manifest's SHA-256 (S2-4) and
+    ``authorized_transfer_sha256`` the authorized transfer manifest's (S2-5).
+    They are copied from that record, never recomputed from a delivery, a
+    manifest in hand or a sidecar. ``reference`` names the private record.
+    """
+
+    reference: str
+    frozen_split_sha256: str
+    authorized_transfer_sha256: str
+
+    def __post_init__(self):
+        if type(self.reference) is not str or not _ID_RE.match(self.reference):
+            raise TransferError("approval reference must be an identifier")
+        for f in ("frozen_split_sha256", "authorized_transfer_sha256"):
+            v = getattr(self, f)
+            if type(v) is not str or not _HEX64_RE.match(v):
+                raise TransferError("%s must be 64 lowercase hex characters" % f)
+
+
+def accept_transfer_evidence(evidence_bytes, transfer_bytes, transfer_sidecar, approval,
+                             allow_synthetic_audit=False):
+    """Restricted side: operational acceptance of a delivered development tree.
+
+    Requires the owner's recorded approval: the transfer manifest's SHA-256
+    must equal ``approval.authorized_transfer_sha256`` and the split it
+    binds must equal ``approval.frozen_split_sha256``. A manifest built from
+    a synthetic audit is refused unless ``allow_synthetic_audit`` (tests).
+    Then the evidence must match exactly. Returns the number of files.
+    """
+    if type(approval) is not OwnerTransferApproval:
+        raise TransferMismatchError("operational acceptance needs the owner's recorded approval")
+    try:
+        t = _check_pair(transfer_bytes, transfer_sidecar)
+    except TransferError as exc:
+        raise TransferMismatchError(str(exc))
+    if hashlib.sha256(transfer_bytes).hexdigest() != approval.authorized_transfer_sha256:
+        raise TransferMismatchError("transfer manifest is not the one the owner authorized")
+    if t.get("split_manifest_sha256") != approval.frozen_split_sha256:
+        raise TransferMismatchError("transfer manifest is not bound to the frozen split")
+    if t.get("dataset_audit_data_class") != "restricted" and not allow_synthetic_audit:
+        raise TransferMismatchError("a transfer from a synthetic audit is never operational")
+    return compare_transfer_evidence(evidence_bytes, transfer_bytes, transfer_sidecar)
+
+
+def verify_transfer_tree(root, transfer_bytes, transfer_sidecar, trusted_split, trusted_audit_bytes,
+                         reconciliation, policy=None, allow_synthetic_audit=False):
+    """Restricted-side staging check of a tree against the trusted private inputs.
+
+    Rebuilds the transfer manifest from ``trusted_split``,
+    ``trusted_audit_bytes`` and ``reconciliation`` (never from the delivery)
+    and requires equality with ``transfer_bytes`` and its sidecar, then
+    measures ``root`` (``measure_delivered_tree``) and compares. Never run
+    this on the Xavier: it needs the private split and audit. Messages report
+    counts only. Returns the number of verified files.
+    """
+    expected, expected_sidecar = build_transfer_manifest(
+        trusted_split, trusted_audit_bytes, reconciliation, policy=policy,
+        allow_synthetic_audit=allow_synthetic_audit)
+    if transfer_bytes != expected or transfer_sidecar != expected_sidecar:
+        raise TransferMismatchError("transfer manifest differs from the trusted split and audit")
+    return compare_transfer_evidence(measure_delivered_tree(root), expected, expected_sidecar)
 
 
 # --------------------------------------------------------------------------
@@ -594,8 +769,8 @@ def _check_pair(data, sidecar):
 def read_transfer_manifest(parent, name):
     """Read a pair published by ``publish_transfer_manifest``; returns (bytes, sidecar).
 
-    Structural checks only. Use ``verify_transfer_tree`` with the trusted
-    split and audit to check content.
+    Structural checks only. Content is checked with ``compare_transfer_evidence``
+    or ``accept_transfer_evidence`` on the restricted side.
     """
     if type(name) is not str or not _ID_RE.match(name) or type(parent) is not str \
             or not _splits._normalized_parent(parent):
@@ -625,3 +800,28 @@ def read_transfer_manifest(parent, name):
             blobs[f] = fh.read(MAX_TRANSFER_BYTES + 1)
     _check_pair(blobs[TRANSFER_FILE], blobs[TRANSFER_SIDECAR])
     return blobs[TRANSFER_FILE], blobs[TRANSFER_SIDECAR]
+
+
+# --------------------------------------------------------------------------
+# Destination command (standard library only; needs nothing but the tree)
+# --------------------------------------------------------------------------
+
+def main(argv=None):
+    """``python -m bowelnca.stage2 measure-tree ROOT``: evidence bytes on stdout."""
+    import sys
+    args = sys.argv[1:] if argv is None else list(argv)
+    if len(args) != 2 or args[0] != "measure-tree":
+        sys.stderr.write("usage: python -m bowelnca.stage2 measure-tree ROOT\n")
+        return 2
+    try:
+        evidence = measure_delivered_tree(args[1])
+    except TransferMismatchError as exc:
+        sys.stderr.write("refused: %s\n" % exc)
+        return 1
+    sys.stdout.buffer.write(evidence)
+    sys.stdout.buffer.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

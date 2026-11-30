@@ -54,7 +54,19 @@ The allocation is identical to schema 1 for the same records, policy and seed. `
 
 ## 4. Allowed-transfer manifest
 
-`build_transfer_manifest(split, audit_bytes) -> (transfer.json bytes, sidecar)` needs a schema-2 split and the exact audit bytes it is bound to (SHA-256 checked). `transfer.json` (`bowelnca.transfer-manifest/1`) lists, for each `development50` case, the `image` and `label` entries with `case_id`, `role`, relative `path` and `sha256`. It also records `split_manifest_sha256`, `dataset_audit_sha256` and `archive_sha256`. The sidecar is `<64 hex>  transfer.json\n`.
+`build_transfer_manifest(split, audit_bytes, reconciliation, policy=None, allow_synthetic_audit=False) -> (transfer.json bytes, sidecar)` runs in restricted storage only.
+
+**Re-derivation first.** It requires a schema-2 split bound to the exact audit bytes (SHA-256 checked). It then re-derives the split with `build_real_split(audit_bytes, reconciliation, policy, ...)` and requires byte equality with the supplied split. So:
+- every builder gate applies on this entry point too, and a blocked or otherwise ineligible audit is refused, even when the split was built directly with P7 and bound to that audit's digest;
+- a split that P7 can replay but that does not follow from the audit and reconciliation is refused, such as a different canonical member while claiming `lowest_numeric_case_id`, another reconciliation, or another policy;
+- a split made under a non-default policy needs that policy passed explicitly; it is never taken from the split.
+
+**Contents.** `transfer.json` (`bowelnca.transfer-manifest/1`) lists, for each `development50` case, the `image` and `label` entries with `case_id`, `role`, relative `path` and `sha256`. It also records:
+- a fixed draft `status`;
+- `split_manifest_sha256`, `dataset_audit_sha256` and `archive_sha256`;
+- `dataset_audit_data_class`.
+
+The sidecar is `<64 hex>  transfer.json\n`.
 
 Refused or never listed:
 - test cases;
@@ -65,8 +77,6 @@ Refused or never listed:
 - any digest that differs from the extraction record;
 - two entries sharing a path.
 
-`verify_transfer_tree(root, transfer_bytes, transfer_sidecar, trusted_split, trusted_audit_bytes)` first rebuilds the manifest from the trusted private split and audit (never from the delivery) and requires byte equality. It then requires that `root` is a normalized real directory holding **exactly** the listed files as regular files (no symlinks, special files or extras), each with the listed digest, hashed through no-follow opens. Messages report counts only, never identifiers or paths.
-
 `publish_transfer_manifest(parent, name, bytes, sidecar)` and `read_transfer_manifest(parent, name)` use the P7 private publication pattern:
 - 0700 staging directory;
 - 0600 `O_EXCL` files, fsynced;
@@ -74,6 +84,28 @@ Refused or never listed:
 - never overwrites;
 - refuses Git work trees and unnormalized parents;
 - removes only its own staging on failure.
+
+## 4a. Two-sided delivery check (keeps private inputs off the Xavier)
+
+The audit, split, reconciliation, transfer manifest and their digests are restricted (D31, D32, `DATA_GOVERNANCE.md`). None of them is copied to the Xavier, and restricted storage is never mounted from it. The check therefore has two sides, run by the owner. This adds no automation or service.
+
+1. **Restricted side, preparation.** Build the draft with `build_transfer_manifest` from the private audit, split and reconciliation. Publish it privately. After scientific sign-off, the owner records two digests in the private approval record: the frozen split manifest's SHA-256 (S2-4) and the authorized transfer manifest's SHA-256 (S2-5).
+2. **Destination side, measurement.** Run `python -m bowelnca.stage2 measure-tree ROOT > evidence.json` (or `measure_delivered_tree(root)`). It receives only the delivered development tree. It writes `bowelnca.transfer-evidence/1`, which holds each regular file's relative path and SHA-256 and nothing else: no case identity, test path or restricted digest. It fails closed on:
+   - any traversal, stat or read error, including an unreadable nested directory;
+   - a symlink;
+   - a special file;
+   - an unsafe name;
+   - more than 10,000 entries.
+
+   Messages never name a path.
+3. **Restricted side, comparison.** Carry `evidence.json` back, outside the Xavier, and compare it there:
+   - `compare_transfer_evidence(evidence, transfer_bytes, sidecar)` is the engineering check of a draft. It requires exactly the listed file set with equal digests and reports counts only.
+   - `accept_transfer_evidence(evidence, transfer_bytes, sidecar, approval)` is **operational acceptance**. `approval` is an `OwnerTransferApproval(reference, frozen_split_sha256, authorized_transfer_sha256)` copied from the owner's private approval record, never recomputed from a delivery, a manifest in hand or a sidecar. The manifest's own digest must equal `authorized_transfer_sha256` and the split it binds must equal `frozen_split_sha256`. A manifest from a synthetic audit is never operational. Only then is the evidence compared.
+4. The owner promotes the delivered tree only after acceptance.
+
+`verify_transfer_tree(root, transfer_bytes, transfer_sidecar, trusted_split, trusted_audit_bytes, reconciliation, policy=None, allow_synthetic_audit=False)` combines the three steps for restricted-side staging. It rebuilds the manifest (with re-derivation), requires byte equality, measures `root` and compares. It needs the private inputs, so it is **never run on the Xavier**, and it is not operational acceptance.
+
+Assumptions: trusted local POSIX, no concurrent hostile writer during measurement, and no filesystem sandbox.
 
 ## 5. Verification
 
@@ -88,7 +120,10 @@ Refused or never listed:
 - P7 rules through the builder;
 - axis choice and decimal conversion;
 - transfer manifest contents and exclusions, audit binding, digest drift and unsafe paths;
+- re-derivation: a direct P7 schema-2 split bound to a blocked audit, a replayable split with an inconsistent canonical choice, another reconciliation and another policy are all refused;
 - tree verification (extra, missing, symlink, digest and forged-manifest cases);
+- fail-closed traversal: an injected traversal error on a nested directory (message names no path), a real unreadable directory (non-root runs), special files, symlinked directories and unsafe names;
+- the two-sided check: a destination process given only the tree path, evidence free of restricted digests and test paths, comparison, and operational acceptance with and without the owner's recorded digests;
 - private publication and reading;
 - a standard-library-only import check.
 

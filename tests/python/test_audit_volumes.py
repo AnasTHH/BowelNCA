@@ -863,7 +863,7 @@ def test_end_to_end_synthetic_audit_to_split_and_transfer(tmp_path):
     res = S2.build_real_split(data, rec, allow_synthetic_audit=True)
     P7.validate_split_manifest(res.manifest_bytes(), res.sidecar_bytes())
     assert {tuple(r.in_plane_spacing_mm) for r in res.audit.records} == {("0.78125", "0.78125")}
-    tbytes, tside = S2.build_transfer_manifest(res, data)
+    tbytes, tside = S2.build_transfer_manifest(res, data, rec, allow_synthetic_audit=True)
     files = json.loads(tbytes)["files"]
     assert len(files) == 100 and not any(f["path"].startswith("second_labels/") for f in files)
     # Deliver exactly the development files and verify against the trusted split and audit.
@@ -873,11 +873,13 @@ def test_end_to_end_synthetic_audit_to_split_and_transfer(tmp_path):
         p.parent.mkdir(parents=True, exist_ok=True)
         with open(os.path.join(info.extracted_root, *f["path"].split("/")), "rb") as src:
             p.write_bytes(src.read())
-    assert S2.verify_transfer_tree(str(dest), tbytes, tside, res, data) == 100
+    assert S2.verify_transfer_tree(str(dest), tbytes, tside, res, data, rec,
+                                    allow_synthetic_audit=True) == 100
     with open(str(dest / files[0]["path"]), "ab") as f:
         f.write(b"x")
     with pytest.raises(S2.TransferMismatchError, match="1 delivered file"):
-        S2.verify_transfer_tree(str(dest), tbytes, tside, res, data)
+        S2.verify_transfer_tree(str(dest), tbytes, tside, res, data, rec,
+                                    allow_synthetic_audit=True)
     # A blocked audit of the same tree is never consumed.
     blocked = dict(audit, status=A.STATUS_BLOCKED)
     with pytest.raises(S2.ReconciliationError, match="blocked"):
