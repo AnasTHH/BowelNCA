@@ -87,6 +87,7 @@ allow_re+='|env/reference/requirements-hd95-reference\.in|env/reference/requirem
 # Stage 1B CPU probe (issue #20, owner-approved 30 Nov 2026): the isolated
 # OctreeNCA reference environment, exactly these two files.
 allow_re+='|env/reference/requirements-octreenca-1b\.in|env/reference/requirements-octreenca-1b\.lock'
+allow_re+='|env/reference/requirements-octreenca-1b-cu126\.in|env/reference/requirements-octreenca-1b-cu126\.lock'
 # Stage 2 S2-1 (issue #29, owner-authorized 30 Nov 2026): the isolated
 # NiBabel audit environment, exactly these two files.
 allow_re+='|env/reference/requirements-s2-audit\.in|env/reference/requirements-s2-audit\.lock)$'
