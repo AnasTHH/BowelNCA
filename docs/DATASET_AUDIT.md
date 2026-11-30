@@ -1,10 +1,10 @@
 # Dataset duplicate and identity audit tooling (Stage 2, S2-1)
 
-`bowelnca.audit` is the tool the project owner runs, in the restricted data role (D32), to re-derive the reported duplicate findings (plan v1.2 section 3.2) before any split. This repository develops and tests it **on synthetic NIfTI volumes only** (issue #29; owner authorization of S2-1, 30 Nov 2026).
+`bowelnca.audit` (tool version `bowelnca.audit/1.1.0`) is the tool the project owner runs, in the restricted data role (D32), to re-derive the reported duplicate findings (plan v1.2 section 3.2) before any split. This repository develops and tests it **on synthetic NIfTI volumes only** (issue #29; owner authorization of S2-1, 30 Nov 2026).
 
-> **No real data here.** No agent and no CI job downloads, opens, processes or transfers the dataset. The owner runs the real audit in verified restricted storage, after the S2-0 stop conditions are recorded and separate entry authority exists. A real audit holds real identifiers and digests, so its output is private by protocol (D31). Only the aggregate summary may be published.
+> **No real data here.** No agent and no CI job downloads, opens, processes or transfers the dataset. The owner runs the real audit in verified restricted storage, after the S2-0 stop conditions are recorded and separate entry authority exists. A real audit holds real identifiers, paths and digests, so its output is private by protocol (D31).
 
-> **Never resolves anything.** The tool reports evidence. It does not choose canonical scans, does not assign patients and does not decide eligibility. Its best status is `ready_for_human_review`. Turning an approved reconciliation into P7 input is S2-2 work, and it needs recorded scientific approval.
+> **Never resolves anything.** The tool reports evidence. It never chooses canonical scans, never assigns patients, never establishes eligibility (`eligibility_established` is always `false`) and never converts units. Its best status is `ready_for_human_review`. Turning an approved reconciliation into P7 input is S2-2 work and needs recorded scientific approval.
 
 ## 1. Environment
 
@@ -14,21 +14,40 @@ The tool runs in a separate, hash-pinned environment: `env/reference/requirement
 - **Packages:** binary wheels only, from PyPI, with `--require-hashes`.
 - **NIfTI reader:** NiBabel 5.3.3 is the only reader. It is imported lazily, so `bowelnca` still imports without it. NumPy 1.24.4 matches the production pin.
 - **Test-only packages:** pytest 9.0.3 and hypothesis.
-- **Advisories:** an OSV batch query on 30 Nov 2026 found no advisory for any locked package.
-  - pytest 8.3.5, the version pinned in `env/dev`, carries GHSA-6w46-j5rx-g56g (tmpdir handling). That is why this lock uses 9.0.3. The dev lock is unchanged here; see the PR's limitations.
+- **Advisories:** an OSV batch query on 30 Nov 2026 found no advisory for any locked package. The `env/dev` pytest 8.3.5 pin has GHSA-6w46-j5rx-g56g; never use that environment for restricted audit work.
 
 The Python 3.8 dev, core and Xavier stacks are unchanged. The CI job `s2-audit-synthetic` installs this lock on x86_64 and ARM64 runners. It sets `BOWELNCA_REQUIRE_AUDIT_ENV=1`, so the NIfTI tests fail rather than skip. It then runs the whole synthetic suite.
+
+**Supported platform.** Everything below assumes a trusted local POSIX filesystem: file identity, atomic renames and symlinks, and no concurrent hostile writer. It is not an access control. Network filesystems, Windows and archives other than ZIP (stored or deflated) are out of scope.
 
 ## 2. Pipeline
 
 | Step | Function | Fails closed on |
 |---|---|---|
-| Archive check and extraction | `extract_archive(archive, dest_parent, published_md5=None, limits=None)` | The archive is not a regular file, or its MD5 differs from the published value (stop before extraction). A member name is unsafe: absolute, drive letter, `..`, `.`, an empty component, a backslash, a control character, or overlong. A member is a symlink or special file, or is encrypted. The compression method is unsupported. Names are duplicated, including duplicates that differ only by case, or a file and a directory share a path. A member count, per-file size, total size or compression ratio exceeds its limit. A CRC mismatch or a size that differs from the declared size. The destination is not an empty, normalized, real directory outside every Git work tree |
+| Archive check and extraction | `extract_archive(archive, dest_parent, published_md5=None, limits=None)` | See below |
 | Inventory | `inventory(root, layout)` | Symlinks or special files in the tree. A file that matches no pattern, or more than one. An invalid case ID. A repeated image or label for one case. An image without a label, or the reverse. An alternate label without an image. A repeated alternate version |
-| Volume checks | `inspect_volume(path, role)` via `run_audit` | See section 3 |
-| Comparisons | `run_audit(root, layout, archive, identity, limits, data_class)` | See section 4 |
-| Private output | `audit_bytes`, `write_private_audit(parent, name, audit)` | A parent inside a Git work tree, a non-normalized or symlinked parent, an existing target (never overwrites). Files are written with mode 0600 and the directory with 0700 |
+| Volume checks | inside `run_audit` (`inspect_volume` for one file) | See section 3 |
+| Comparisons | `run_audit(root, layout, archive, identity, limits, data_class)` | See sections 4 and 5 |
+| Private output | `write_private_audit`, `read_private_audit` | See section 6 |
 | Public summary | `public_summary(audit)` | Built only from integers, booleans and fixed finding codes |
+
+**Archive check and extraction** fails closed on any of the following:
+- The archive is a symlink or not a regular file.
+- Its MD5 differs from the published value. This stops before extraction.
+- It changed while being hashed or extracted.
+- A member name is unsafe: absolute, a drive letter, `..`, `.`, an empty component, a backslash, a control character, an overlong name, or a NUL in the original name.
+- A member is a symlink or special file, or is encrypted.
+- The compression method is unsupported.
+- Names are duplicated, or differ only by case, including implicit parent directories. A file and a directory share a path.
+- A member count, per-file size, total size or compression ratio exceeds its limit.
+- A CRC mismatch, or a member whose size differs from its declared size.
+- The destination is not an empty, normalized, real directory outside every Git work tree.
+
+The archive is opened once, without following symlinks. The same open file is hashed and then parsed, and its device, inode, size and modification time are checked again after extraction. Every member is validated before anything is written.
+
+Extraction writes into a private staging directory with `O_EXCL|O_NOFOLLOW`, streaming within each declared size. The SHA-256 of each extracted file is recorded in `ArchiveInfo.extracted_files`. The staging directory is renamed to `dest_parent/source` only on success; on any failure it is removed.
+
+**Restricted runs are bound to a verified extraction.** `data_class="restricted"` requires an `ArchiveInfo` whose published MD5 matched. `root` must be that archive's extraction root. The inventoried file set must equal the extraction record, and every opened volume's digest must equal its extraction digest. Otherwise the run fails with `extracted_tree_modified`.
 
 The command line is for owner use in restricted storage only:
 
@@ -37,100 +56,136 @@ python -m bowelnca.audit --archive ARCHIVE --published-md5 MD5 --extract-parent 
     --layout LAYOUT.json [--identity IDENTITY.json] --out-parent PRIVATE_DIR --name RUN
 ```
 
-It prints only the aggregate summary. It exits 2 when the audit is blocked.
+It validates the output destination, the layout and the identity file before it touches the archive. It parses JSON strictly: duplicate keys and NaN or Infinity are rejected, so a patient mapping cannot be ambiguous. It prints only the aggregate summary and exits 2 when the audit is blocked.
 
-Extraction validates every member before writing anything. It writes into a private staging directory with `O_EXCL|O_NOFOLLOW`, streaming within each member's declared size. Only after every member and its CRC check out is the staging directory renamed to `dest_parent/source`. On any failure the staging directory is removed.
-
-**Layout.** The archive's file naming is not assumed. It must be established by the owner after authorized acquisition, and is passed as an `AuditLayout`: full-match regular expressions for images and labels (named group `case`), optional alternate labels (`case`, `version`) and files to ignore, such as a README or licence text. Pairs are inventoried as image plus mask. The plan's "114 files" is a count to re-derive, not an input.
+**Layout.** The archive's file naming is not assumed. The owner establishes it after authorized acquisition and passes it as an `AuditLayout`: full-match regular expressions for images and labels (named group `case`), optional alternate labels (`case`, `version`) and files to ignore.
 
 ## 3. Volume checks
 
-Every volume is NIfTI-1 or NIfTI-2 and must be 3D within the voxel limit.
+Every volume must be NIfTI-1 or NIfTI-2 and 3D. Every interpretation step is guarded, so a malformed header, orientation or scaling becomes a recorded fatal finding, never an uncaught error. The voxel count is computed with Python integers before any data is read.
 
 **Fatal:**
-- Unreadable file or not NIfTI.
+- Unreadable or not NIfTI; `header_uninterpretable`; `orientation_or_data_failed`.
 - Not 3D.
-- Non-finite or non-positive voxel sizes.
-- An affine rejected by `inverse.validate_affine`, which checks finiteness, spacing range and conditioning.
-- An unsupported dtype.
-- A label volume with non-identity scaling, non-integer values, non-finite values, or values outside the P2 source set 0 to 10.
-- An image and label that are not on the same grid (tolerance `GEOMETRY_ATOL_MM` = 1e-4 mm, because NIfTI stores affines in float32).
+- Voxel count above `max_voxels`, or `resource_budget_exceeded`: one volume's working set (stored plus canonical copies plus float64 decoded and scratch) exceeds `max_working_bytes`.
+- Unsupported dtype.
+- `invalid_scaling`: an infinite raw scaling field, or a non-finite or zero effective slope. Per NIfTI, a raw slope of 0 or NaN means "no scaling". The raw fields are recorded alongside the effective ones.
+- Non-finite or non-positive voxel sizes, or an affine rejected by `inverse.validate_affine`.
+- `geometry_unresolved`: the spatial unit is not mm (including `unknown`), there is no coded orientation, or qform and sform disagree. The specific reason is also recorded as a review finding.
+- For label volumes: scaling, non-integer, non-finite, or outside the P2 source set 0 to 10. Labels are then held as `uint8`.
 
-**For review:**
-- No coded orientation.
-- qform and sform disagree.
-- Spatial unit other than mm.
-- Scaled image.
-- Non-finite image voxels.
-- Empty target (no source label 3).
-- Any reader warning.
+**For review:** scaled image; non-finite stored image voxels or non-finite decoded values; empty target (no source label 3); any reader warning.
 
-Nothing is resampled, rounded or clipped.
+**Geometry claims.** Only a volume with `geometry_verified_mm: true` gets `spacing_mm`. Any other volume gets `spacing_native_units` and its affine fields are named `*_native_units`. No physical-grid relation is claimed between two volumes unless both are verified.
 
-**Digests**, recorded privately:
+A grid relation records two things separately:
+- `canonical_grid_equal`: lossless reorientation to the closest RAS axes gives the same shape and affine within `GEOMETRY_ATOL_MM` (1e-4 mm).
+- `stored_grid_equal`: the stored axis order and affine also agree. This matters for later preprocessing.
+
+An image and label on the same canonical grid but a different stored grid is a review finding.
+
+**Digests,** all private:
 - SHA-256 of the raw file.
-- `voxel_digest`: stored, unscaled values in stored axis order.
-- `canonical_voxel_digest`: the same values reoriented to the closest RAS axes by a lossless permutation and flip.
+- `voxel_digest`: stored, unscaled values in stored order.
+- `canonical_voxel_digest`: the same values in canonical order. Both voxel digests include dtype, shape and scaling.
+- `decoded_digest` (images): decoded float64 values in canonical order, independent of encoding.
 
-Each voxel digest covers the dtype, shape and the reader's scaling. Values are little-endian. Every float in the audit is serialized as `float.hex` text, so the canonical JSON holds no binary floats.
+All floats in the audit are `float.hex` text.
 
 ## 4. Comparisons
 
-- **Exact duplicate images.** Candidates share a canonical voxel digest. Every candidate is then confirmed with `numpy.array_equal`, independently of the digest. A failed confirmation is fatal. Groups are classified as `exact` (canonical affines agree) or `voxels_equal_geometry_differs` (for review). A different storage orientation is flagged too.
-- **Suspicious near-duplicates.** Images that are not identical but share a canonical shape, with a Pearson correlation of at least 0.999, are flagged for human review. They are never merged. The screen has a pair limit; reaching it is flagged.
-- **Label versions.** Within each duplicate group, and for each alternate label against its primary, labels are compared only when the grids are verified equal. The comparison records whether they are identical, the number of differing voxels and the label-3 Dice (P4 `metrics.dice`, D26 rules). This is **annotation-version variability, not reader variability**.
-- **Candidate canonical scan.** The lowest numeric case ID is recorded as `candidate_canonical` with `candidate_approved: false`. It is a deterministic candidate rule, not evidence that its mask is the better one. Non-numeric IDs give no candidate.
-- **Patient identity.** Identity comes only from `IdentityEvidence`, which the owner supplies from an authoritative source; the source text stays private. Without it, identity is `unknown` and every case lacks `patient_id`. The tool never derives patients from scan IDs or anatomy. With evidence, it reports:
+- **Exact duplicate images.** Candidates share a canonical voxel digest. Each pair is confirmed with `numpy.array_equal` after reloading. Classes:
+  - `exact`: verified and on the same canonical grid.
+  - `voxels_equal_geometry_differs`: for review.
+  - `voxels_equal_geometry_unverified`.
+
+  A different stored orientation is flagged. Exactness includes dtype and scaling by design, so this is **not an exhaustive unique-image determination**.
+- **Decoded-equal candidates.** Images with equal decoded values but a different encoding are listed in `decoded_equal_candidates` and flagged for review. They are never merged.
+- **Suspicious near-duplicates.** Pairs on the same canonical shape are screened on bounded strided subsamples. Any pair at or above correlation 0.999 is confirmed on the full arrays. Confirmed pairs are flagged, never merged.
+- **Label versions.** Within each duplicate group, and for each alternate label against its primary, labels are compared only on a verified, equal canonical millimetre grid. The comparison records whether they are identical, how many voxels differ, and the label-3 Dice (P4 `metrics.dice`, D26). It is reported as annotation-version variability, not reader variability. A comparison with unresolved geometry is refused, not computed.
+- **Candidate canonical scan.** The lowest numeric case ID is recorded with `candidate_approved: false`.
+- **Patient identity.** Identity comes only from owner-supplied `IdentityEvidence`. Without it, identity is `unknown` and no `patient_id` exists. With it, the audit reports:
   - coverage gaps;
   - evidence for unknown cases (fatal);
-  - duplicate groups with the same or conflicting patients;
-  - repeated patients, meaning more than one distinct image for one patient.
+  - groups with the same or conflicting patients;
+  - repeated patients.
 
-  The Data Descriptor describes one case per patient but no recoverable patient-to-file mapping (review on #29). An unresolved identity question stops the split.
-- **Counts.** Re-derived counts are compared with the reported 114 pairs, 11 groups, 12 exclusions and 102 unique scans. A mismatch is a review finding. Evidence is kept even when eligibility differs; the counts are never forced.
+  Every known case contributes, aliases included. A patient is "repeated" when it is linked to more than one distinct image (a duplicate group counts as one image). So a conflicting alias that shares a patient with another image is not hidden. Conflicts stay unresolved.
 
-## 5. Outputs
+## 5. Resource bounds and honest coverage
 
-The private audit (`bowelnca.dataset-audit/1`) is `dataset_audit.json` plus a `sha256sum`-format sidecar. It contains:
-- archive digests;
-- the layout;
-- limits and thresholds;
-- reported and re-derived counts;
-- every case with its digests and facts;
-- duplicate groups, near-duplicates and identity status;
-- the findings.
+At most two volumes are resident at a time. The first pass records facts and digests and discards the arrays. Every comparison reloads its pair, verifies each file's digest against the first pass, and checks the pair's estimated working set against `max_working_bytes` before loading. The only data retained across the audit are the screening subsamples. Their total is capped by `max_retained_bytes`, and each is capped by `screen_max_voxels`. A budget overrun is a fatal `resource_budget_exceeded` finding with private evidence; out-of-memory is never used as a control. The owner confirms the real budget privately before acquisition. The defaults are not a measurement.
 
-Two runs on the same tree produce identical bytes.
+**Counts** are split into four groups:
+- **Inventoried:** `inventoried_image_files`, `inventoried_label_files`, `inventoried_pairs`, `alternate_label_files`, `ignored_files`.
+- **Opened and validated:** `images_opened_ok`, `labels_opened_ok`, `alternates_opened_ok`.
+- **Comparable with the report:**
+  - `image_label_pairs`: verified, aligned pairs.
+  - `duplicate_image_groups`.
+  - `excluded_files`: exact-group aliases.
+  - `unique_images`: images opened minus aliases. This is an estimate, not an eligibility determination.
+- **`coverage`:** every limitation counter and a `complete` flag. Coverage is complete only when every volume opened, no comparison was refused for budget or geometry, the screen finished and no fatal finding exists. The limitation counters are:
+  - refused comparisons;
+  - undefined correlations (constant or non-finite data);
+  - images with a unique shape that were not screened;
+  - images without a decoded digest;
+  - pairs screened;
+  - whether the screen completed.
 
-The public summary, intended for `reports/duplicate_audit.md`, contains:
-- the status;
-- the count table;
-- class counts;
+The re-derived counts are compared with the reported 114 pairs, 11 groups, 12 exclusions and 102 unique scans **only when coverage is complete**. Otherwise every match is `null`, which reads "not established". Evidence is kept even when eligibility differs; counts are never forced.
+
+## 6. Outputs
+
+**Private audit.** The audit (`bowelnca.dataset-audit/1`) is published with the P7 pattern. Both `dataset_audit.json` and its `sha256sum` sidecar are written to a 0700 staging directory with mode 0600 and `O_EXCL`, and fsynced. Then one `symlink` makes the complete pair visible as `parent/name`. The write:
+- never overwrites, including against a concurrent writer that wins the race;
+- removes only its own staging directory on a failure before the commit;
+- reports "published but durability unconfirmed" if only the final directory fsync fails.
+
+`read_private_audit` accepts only a symlink to a private staging directory holding exactly the two bounded regular files, with a matching sidecar and canonical, strictly parsed JSON. Two runs on the same tree produce identical bytes. The private audit includes relative paths, per-file digests and the extraction record. It never leaves private storage.
+
+**Public summary.** `public_summary` produces an aggregate-only draft for `reports/duplicate_audit.md`, built from a trusted `run_audit` record. It is meant for human review before publication and is not a general redactor for imported JSON. It contains:
+- the status and coverage;
+- the count table, with "not established" where coverage is incomplete;
+- inventory and opened counts;
+- class counts and screen limitations;
 - the identity status;
-- the number of label-version comparisons, with the minimum, median and maximum label-3 Dice;
+- the minimum, median and maximum label-3 Dice;
 - counts per finding code.
 
-A test checks that alphanumeric case IDs, patient IDs, the layout directories, file extensions, the evidence source, temporary paths and hex digests never appear in it.
+A test checks that alphanumeric case IDs, patient IDs, layout directories, file extensions, the evidence source, temporary paths and hex digests never appear in it.
 
-## 6. Verification
+## 7. Verification
 
-The tests are `tests/python/test_audit_archive.py` and `tests/python/test_audit_volumes.py`.
+**`tests/python/test_audit_archive.py`** needs only the standard library and runs in every CI job, including Python 3.8. It covers:
+- extraction modes and the per-file digest record;
+- the three MD5 cases;
+- unsafe names, including a NUL in the original name;
+- links and special files, including a FIFO archive;
+- duplicate names and case-folded collisions, including implicit parents;
+- encryption, a compression bomb, and the size and count limits;
+- a corrupt member leaving nothing behind;
+- destination rules;
+- strict JSON;
+- layout and limits validation.
 
-- **Archive tests** need only the standard library. They run in every CI job, including Python 3.8. They cover a safe extraction with private modes, MD5 match, mismatch and absence, nine unsafe-name forms, links and special files, duplicate and case-folded names, file and directory conflicts, encryption, a compression bomb, the three size and count limits, a corrupt member leaving nothing behind, a non-ZIP file, destination rules (non-empty, symlink, unnormalized, inside Git, missing), a symlinked archive, and limits and layout validation.
-- **NIfTI tests** use P1 phantoms written to `tmp_path`. They cover:
-  - a clean cohort, which reaches review status, never resolved;
-  - byte-identical, reoriented and relocated duplicates;
-  - label-version and alternate-label Dice against a hand-computed value;
-  - near-duplicate flagging and the pair bound;
-  - identity conflicts, repeats, gaps, unknown cases and a same-patient group;
-  - every fatal and review volume check;
-  - layout findings, ambiguous matches and symlinks;
-  - determinism and the private writer;
-  - the identifier-free public summary;
-  - an end-to-end command-line run on a synthetic ZIP.
+**`tests/python/test_audit_volumes.py`** uses P1 phantoms in `tmp_path`. Round one covered: a clean cohort, all three duplicate kinds, label versions and alternates, near-duplicates and the pair bound, identity, every volume check, layout findings, determinism and the identifier-free summary. Round two adds regressions for:
+- mm against metre and unknown units, with alignment and Dice refused and no `spacing_mm`;
+- conflicting qform and sform;
+- canonical-equal but stored-different grids;
+- invalid and zero scaling;
+- overflowing header dimensions;
+- decoded-equal encodings, never merged;
+- constant images (undefined correlation);
+- alias identity not dropped;
+- working, pairwise and retained budgets;
+- failed images excluded from counts, with "not established" matches;
+- `uint8` labels;
+- restricted-run binding and tamper detection;
+- the private pair round trip, an injected second-file failure, a lost race and tampered reads;
+- the command line refusing an existing output and duplicate-key identity before extraction.
 
-## 7. Open items (not decided here)
+## 8. Open items (not decided here)
 
 - Patient identity source and rule (#29 decision 4), D29 parameters, allocation, the canonical-selection rule and the 2a/2b amendment are scientific decisions.
-- The layout of the real archive is established by the owner after authorized acquisition.
+- The real archive layout and the real memory budget are owner inputs, confirmed privately.
 - The 0.999 near-duplicate correlation and the 1e-4 mm geometry tolerance are engineering defaults. They only trigger human review; they decide nothing.

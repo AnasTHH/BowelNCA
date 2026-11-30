@@ -116,6 +116,38 @@ def test_duplicate_and_case_folded_names_are_refused(tmp_path):
         A.extract_archive(_zip(tmp_path / "b.zip", [("X", b"1"), ("x", b"2")]), _dest(tmp_path, "d2"))
 
 
+def test_case_fold_collision_of_implicit_parent_directories(tmp_path):
+    with pytest.raises(A.ArchiveError, match="only by case"):
+        A.extract_archive(_zip(tmp_path / "a.zip", [("Dir/x", b"1"), ("dir/y", b"2")]), _dest(tmp_path))
+
+
+def test_nul_in_original_member_name_is_refused(tmp_path):
+    arc = _zip(tmp_path / "a.zip", [("okname", b"1")], compression=zipfile.ZIP_STORED)
+    data = bytearray(_read(arc))
+    for sig, off in ((b"PK\x03\x04", 30), (b"PK\x01\x02", 46)):
+        i = data.find(sig)
+        data[i + off + 2] = 0  # "ok\0ame": the reader truncates the name at NUL
+    _write(arc, bytes(data))
+    with pytest.raises(A.ArchiveError, match="NUL|altered"):
+        A.extract_archive(arc, _dest(tmp_path))
+
+
+def test_extraction_records_per_file_digests(tmp_path):
+    info = A.extract_archive(_zip(tmp_path / "a.zip", GOOD), _dest(tmp_path))
+    assert dict(info.extracted_files) == {
+        n: hashlib.sha256(d).hexdigest() for n, d in GOOD if not n.endswith("/")}
+
+
+def test_strict_json_rejects_duplicate_keys_and_nan():
+    with pytest.raises(A.AuditError, match="duplicate"):
+        A.strict_json_loads(b'{"a": 1, "a": 2}')
+    with pytest.raises(A.AuditError, match="NaN"):
+        A.strict_json_loads(b'{"a": NaN}')
+    with pytest.raises(A.AuditError):
+        A.strict_json_loads(b"\xff")
+    assert A.strict_json_loads(b'{"a": [1]}') == {"a": [1]}
+
+
 def test_file_directory_conflict_is_refused(tmp_path):
     with pytest.raises(A.ArchiveError, match="same path"):
         A.extract_archive(_zip(tmp_path / "a.zip", [("a", b"1"), ("a/b", b"2")]), _dest(tmp_path))
@@ -191,8 +223,11 @@ def test_destination_rules(tmp_path):
 def test_archive_must_be_a_regular_file(tmp_path):
     arc = _zip(tmp_path / "a.zip", GOOD)
     os.symlink(arc, str(tmp_path / "alias.zip"))
-    with pytest.raises(A.ArchiveError, match="regular file"):
+    with pytest.raises(A.ArchiveError, match="symlink"):
         A.extract_archive(str(tmp_path / "alias.zip"), _dest(tmp_path))
+    os.mkfifo(str(tmp_path / "fifo.zip"))
+    with pytest.raises(A.ArchiveError, match="regular file"):
+        A.extract_archive(str(tmp_path / "fifo.zip"), _dest(tmp_path, "d2"))
 
 
 def test_limits_validation():

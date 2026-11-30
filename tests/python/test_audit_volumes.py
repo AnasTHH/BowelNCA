@@ -101,8 +101,12 @@ def test_clean_cohort_is_ready_for_review_never_resolved(tmp_path):
     assert audit["identity"]["status"] == "unknown"
     assert all("patient_id" not in c for c in audit["cases"])
     case = audit["cases"][0]
-    assert case["label"]["label_values"] == [0, 3, 4] or 3 in case["label"]["label_values"]
-    assert case["label"]["aligned_with_image"] is True
+    assert 3 in case["label"]["label_values"]
+    assert case["label"]["alignment"] == {"verified": True, "canonical_grid_equal": True,
+                                          "stored_grid_equal": True}
+    assert "spacing_mm" in case["image"] and case["image"]["geometry_verified_mm"] is True
+    assert audit["coverage"]["complete"] is True
+    assert audit["eligibility_established"] is False
     assert re.fullmatch(r"[0-9a-f]{64}", case["image"]["file_sha256"])
 
 
@@ -230,9 +234,9 @@ def test_same_patient_group(tmp_path):
     (lambda r: _patch_slope(str(r / "images" / "1.nii.gz"), 0.5, 1.0),
      "image_scaled", A.SEVERITY_REVIEW),
     (lambda r: _save(str(r / "images" / "1.nii.gz"), _image(1), unit="meter"),
-     "spatial_unit_not_mm", A.SEVERITY_REVIEW),
+     "geometry_unresolved", A.SEVERITY_FATAL),
     (lambda r: _save(str(r / "images" / "1.nii.gz"), _image(1), qform_shift=1.0),
-     "qform_sform_disagree", A.SEVERITY_REVIEW),
+     "geometry_unresolved", A.SEVERITY_FATAL),
     (lambda r: _save(str(r / "images" / "1.nii.gz"), _image(1)[..., None]),
      "not_3d", A.SEVERITY_FATAL),
     (lambda r: _save(str(r / "labels" / "1.nii.gz"), np.array(_BASE.labels)[:, :, :-1]),
@@ -319,6 +323,7 @@ def test_audit_is_deterministic_and_private(tmp_path):
     out = tmp_path / "private"
     out.mkdir()
     target = A.write_private_audit(str(out), "audit1", json.loads(a1))
+    target = os.path.join(str(out), os.readlink(target))
     for f in (A.AUDIT_FILE, A.AUDIT_SIDECAR):
         assert stat.S_IMODE(os.stat(os.path.join(target, f)).st_mode) == 0o600
     with open(os.path.join(target, A.AUDIT_FILE), "rb") as f:
@@ -376,3 +381,257 @@ def test_cli_end_to_end(tmp_path, capsys):
     with open(str(tmp_path / "out" / "run1" / A.AUDIT_FILE), "rb") as f:
         saved = json.loads(f.read())
     assert saved["data_class"] == "restricted" and saved["archive"]["md5"] == md5
+
+
+# --------------------------------------------------------------------------
+# Round-2 regressions (review of d55cdda: F1 geometry/encoding/identity,
+# F2 resource bounds and coverage, F3 provenance and private output)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("unit", ["meter", "unknown"])
+def test_non_mm_label_blocks_alignment_and_dice(tmp_path, unit):
+    root = _tree(tmp_path, 2)
+    _copy(root, 1, 5)
+    _save(str(root / "labels" / "5.nii.gz"), np.array(_BASE.labels), unit=unit)
+    _save(str(root / "second_labels" / "1_v2.nii.gz"), np.array(_BASE.labels), unit=unit)
+    audit = A.run_audit(str(root), LAYOUT)
+    assert audit["status"] == A.STATUS_BLOCKED
+    case5 = next(c for c in audit["cases"] if c["case_id"] == "5")
+    assert case5["label"]["geometry_verified_mm"] is False
+    assert "spacing_mm" not in case5["label"] and "spacing_native_units" in case5["label"]
+    assert case5["label"]["alignment"]["verified"] is False
+    lv = audit["duplicate_groups"][0]["label_versions"][0]
+    assert lv["compared"] is False and "target_dice" not in lv
+    alt = next(c for c in audit["cases"] if c["case_id"] == "1")["alternate_labels"][0]
+    assert alt["comparison_with_primary"]["compared"] is False
+    assert audit["coverage"]["complete"] is False
+    assert audit["counts_match_report"]["image_label_pairs"] is None
+
+
+def test_conflicting_orientation_metadata_is_unresolved(tmp_path):
+    root = _tree(tmp_path, 2)
+    _save(str(root / "images" / "1.nii.gz"), _image(1), qform_shift=2.0)
+    audit = A.run_audit(str(root), LAYOUT)
+    case1 = next(c for c in audit["cases"] if c["case_id"] == "1")
+    assert case1["image"]["geometry_verified_mm"] is False
+    assert case1["label"]["alignment"]["verified"] is False
+    assert {"qform_sform_disagree", "geometry_unresolved"} <= set(_codes(audit))
+
+
+def test_canonical_equal_but_stored_grid_differs_is_reported(tmp_path):
+    root = _tree(tmp_path, 1)
+    flip = np.diag([-1.0, 1.0, 1.0, 1.0])
+    flip[0, 3] = _BASE.image.shape[0] - 1
+    _save(str(root / "labels" / "1.nii.gz"), np.array(_BASE.labels)[::-1].copy(), _BASE.affine.dot(flip))
+    audit = A.run_audit(str(root), LAYOUT)
+    al = audit["cases"][0]["label"]["alignment"]
+    assert al == {"verified": True, "canonical_grid_equal": True, "stored_grid_equal": False}
+    assert "image_label_stored_grid_differs" in _codes(audit, A.SEVERITY_REVIEW)
+    assert _codes(audit, A.SEVERITY_FATAL) == []
+
+
+@pytest.mark.parametrize("slope, inter", [(float("inf"), 0.0), (-float("inf"), 0.0), (1.0, float("inf"))])
+def test_invalid_scaling_is_recorded_not_raised(tmp_path, slope, inter):
+    root = _tree(tmp_path, 1)
+    _patch_slope(str(root / "images" / "1.nii.gz"), slope, inter)
+    audit = A.run_audit(str(root), LAYOUT)
+    codes = _codes(audit, A.SEVERITY_FATAL)
+    assert "invalid_scaling" in codes or "header_uninterpretable" in codes or "unreadable_volume" in codes
+
+
+def test_zero_slope_means_unscaled_per_nifti(tmp_path):
+    root = _tree(tmp_path, 1)
+    _patch_slope(str(root / "images" / "1.nii.gz"), 0.0, 0.0)
+    audit = A.run_audit(str(root), LAYOUT)
+    assert _codes(audit, A.SEVERITY_FATAL) == []
+    assert audit["cases"][0]["image"]["raw_scl_slope"] == (0.0).hex()
+
+
+def test_huge_header_dimensions_do_not_overflow(tmp_path):
+    root = _tree(tmp_path, 1)
+    path = str(root / "images" / "1.nii.gz")
+    with gzip.open(path, "rb") as f:
+        data = bytearray(f.read())
+    data[42:48] = struct.pack("<hhh", 32767, 32767, 32767)   # dim[1..3]
+    with gzip.open(path, "wb") as f:
+        f.write(bytes(data))
+    audit = A.run_audit(str(root), LAYOUT)
+    assert {"volume_too_large", "unreadable_volume"} & set(_codes(audit, A.SEVERITY_FATAL))
+
+
+def test_decoded_equal_under_different_encoding_is_a_candidate_not_merged(tmp_path):
+    root = _tree(tmp_path, 2)
+    ints = (np.arange(_BASE.image.size, dtype=np.int32).reshape(_BASE.image.shape) % 1000).astype(np.int16)
+    _save(str(root / "images" / "1.nii.gz"), ints)
+    _save(str(root / "images" / "8.nii.gz"), ints.astype(np.float32))
+    _save(str(root / "labels" / "8.nii.gz"), np.array(_BASE.labels))
+    audit = A.run_audit(str(root), LAYOUT)
+    assert audit["duplicate_groups"] == []
+    assert [d["cases"] for d in audit["decoded_equal_candidates"]] == [["1", "8"]]
+    assert "decoded_equal_encoding_differs" in _codes(audit, A.SEVERITY_REVIEW)
+    assert audit["counts"]["unique_images"] == 3   # never merged
+
+
+def test_constant_images_record_undefined_correlation(tmp_path):
+    root = _tree(tmp_path, 1)
+    for i in (2, 3):
+        _save(str(root / "images" / ("%d.nii.gz" % i)), np.full(_BASE.image.shape, float(i), np.float32))
+        _save(str(root / "labels" / ("%d.nii.gz" % i)), np.array(_BASE.labels))
+    audit = A.run_audit(str(root), LAYOUT)
+    assert audit["coverage"]["correlation_undefined"] >= 1
+
+
+def test_alias_identity_is_not_dropped(tmp_path):
+    root = _tree(tmp_path, 3)
+    _copy(root, 1, 11)
+    # 1 and 11 are one image under conflicting patients; 11's patient also owns image 2.
+    ev = A.IdentityEvidence("synthetic", {"1": "PA", "11": "PB", "2": "PB", "3": "PC"})
+    audit = A.run_audit(str(root), LAYOUT, identity=ev)
+    reps = [f["cases"] for f in audit["findings"] if f["code"] == "repeated_patient"]
+    assert reps == [["2", "11"]]
+    assert audit["identity"]["group_status"][0]["status"] == "conflict"
+
+
+def test_working_budget_blocks_cleanly(tmp_path):
+    root = _tree(tmp_path, 2)
+    audit = A.run_audit(str(root), LAYOUT, limits=A.Limits(max_working_bytes=1000))
+    assert audit["status"] == A.STATUS_BLOCKED
+    assert "resource_budget_exceeded" in _codes(audit, A.SEVERITY_FATAL)
+    assert audit["counts"]["images_opened_ok"] == 0 and audit["counts"]["unique_images"] == 0
+    assert audit["coverage"]["complete"] is False
+
+
+def test_pairwise_budget_refuses_comparison(tmp_path):
+    root = _tree(tmp_path, 2)
+    _copy(root, 1, 5)
+    one = _BASE.image.size * (2 * 4 + 16)
+    audit = A.run_audit(str(root), LAYOUT, limits=A.Limits(max_working_bytes=one + 10))
+    assert audit["coverage"]["comparisons_refused_budget"] >= 1
+    assert audit["status"] == A.STATUS_BLOCKED
+
+
+def test_retained_budget_stops_screen(tmp_path):
+    root = _tree(tmp_path, 3)
+    audit = A.run_audit(str(root), LAYOUT, limits=A.Limits(max_retained_bytes=1, screen_max_voxels=64))
+    assert audit["coverage"]["near_duplicate_screen_complete"] is False
+    assert audit["status"] == A.STATUS_BLOCKED
+
+
+def test_failed_image_is_not_counted(tmp_path):
+    root = _tree(tmp_path, 3)
+    (root / "images" / "2.nii.gz").write_bytes(b"\x1f\x8b garbage")
+    audit = A.run_audit(str(root), LAYOUT)
+    c = audit["counts"]
+    assert c["inventoried_image_files"] == 3 and c["images_opened_ok"] == 2
+    assert c["unique_images"] == 2 and c["image_label_pairs"] == 2
+    assert audit["coverage"]["complete"] is False
+    assert set(audit["counts_match_report"].values()) == {None}
+    assert "not established" in A.public_summary(audit)
+
+
+def test_labels_are_not_retained_as_int64(tmp_path):
+    root = _tree(tmp_path, 1)
+    facts, problems, vol, _ = A._open_volume(str(root / "labels" / "1.nii.gz"), A.ROLE_LABEL, A.Limits(), True)
+    assert vol.canonical.dtype == np.uint8
+
+
+def _zip_tree(root, arc):
+    with zipfile.ZipFile(str(arc), "w") as zf:
+        for dirpath, _, files in os.walk(str(root)):
+            for f in sorted(files):
+                p = os.path.join(dirpath, f)
+                zf.write(p, os.path.relpath(p, str(root)))
+
+
+def test_restricted_audit_is_bound_to_a_verified_extraction(tmp_path):
+    root = _tree(tmp_path, 2)
+    arc = tmp_path / "a.zip"
+    _zip_tree(root, arc)
+    (tmp_path / "x").mkdir()
+    unverified = A.extract_archive(str(arc), str(tmp_path / "x"))
+    with pytest.raises(A.AuditError, match="published MD5"):
+        A.run_audit(unverified.extracted_root, LAYOUT, archive=unverified, data_class="restricted")
+    with pytest.raises(A.AuditError, match="published MD5"):
+        A.run_audit(str(root), LAYOUT, data_class="restricted")
+    with pytest.raises(A.AuditError, match="extraction root"):
+        A.run_audit(str(root), LAYOUT, archive=unverified)
+    # Tampering after extraction is detected.
+    with open(os.path.join(unverified.extracted_root, "README.txt"), "a") as f:
+        f.write("x")
+    _save(os.path.join(unverified.extracted_root, "labels", "2.nii.gz"), np.zeros(_BASE.labels.shape, np.uint8))
+    audit = A.run_audit(unverified.extracted_root, LAYOUT, archive=unverified)
+    hits = [f for f in audit["findings"] if f["code"] == "extracted_tree_modified"]
+    assert hits and audit["status"] == A.STATUS_BLOCKED
+    assert audit["archive"]["extracted_files"]["images/1.nii.gz"] == unverified.extracted_files["images/1.nii.gz"]
+
+
+def test_private_pair_roundtrip_and_failures(tmp_path, monkeypatch):
+    audit = A.run_audit(str(_tree(tmp_path, 2)), LAYOUT)
+    out = tmp_path / "private"
+    out.mkdir()
+    final = A.write_private_audit(str(out), "run1", audit)
+    assert os.path.islink(final)
+    assert A.read_private_audit(str(out), "run1") == json.loads(A.audit_bytes(audit)[0])
+    # Injected failure on the second file: nothing published, own staging removed.
+    real = A._write_private_file
+    calls = []
+
+    def flaky(d, f, payload):
+        calls.append(f)
+        if f == A.AUDIT_SIDECAR:
+            raise OSError(5, "injected")
+        return real(d, f, payload)
+
+    monkeypatch.setattr(A, "_write_private_file", flaky)
+    before = set(os.listdir(str(out)))
+    with pytest.raises(A.AuditWriteError, match="nothing was published"):
+        A.write_private_audit(str(out), "run2", audit)
+    assert set(os.listdir(str(out))) == before
+    monkeypatch.setattr(A, "_write_private_file", real)
+    # A concurrent writer wins between the check and the commit.
+    real_symlink = os.symlink
+
+    def racing(src, dst):
+        real_symlink("elsewhere", dst)
+        return real_symlink(src, dst)
+
+    monkeypatch.setattr(A.os, "symlink", racing)
+    with pytest.raises(A.AuditWriteError, match="never overwritten"):
+        A.write_private_audit(str(out), "run3", audit)
+    monkeypatch.setattr(A.os, "symlink", real_symlink)
+    assert os.readlink(str(out / "run3")) == "elsewhere"
+    assert not [n for n in os.listdir(str(out)) if n.startswith(".audit-staging-")
+                and n != os.readlink(final)]
+    # Readers fail closed on tampering and foreign targets.
+    with pytest.raises(A.AuditReadError):
+        A.read_private_audit(str(out), "run3")
+    target = os.path.join(str(out), os.readlink(final), A.AUDIT_FILE)
+    os.chmod(target, 0o600)
+    with open(target, "ab") as f:
+        f.write(b" ")
+    with pytest.raises(A.AuditReadError, match="sidecar"):
+        A.read_private_audit(str(out), "run1")
+
+
+def test_cli_validates_output_and_inputs_before_extraction(tmp_path):
+    root = _tree(tmp_path, 1)
+    arc = tmp_path / "a.zip"
+    _zip_tree(root, arc)
+    with open(str(arc), "rb") as f:
+        md5 = hashlib.md5(f.read()).hexdigest()
+    for d in ("x", "out"):
+        (tmp_path / d).mkdir()
+    (tmp_path / "out" / "run1").mkdir()
+    lay = tmp_path / "layout.json"
+    lay.write_text(json.dumps(LAYOUT.as_dict()))
+    base = ["--archive", str(arc), "--published-md5", md5, "--extract-parent", str(tmp_path / "x"),
+            "--layout", str(lay), "--out-parent", str(tmp_path / "out")]
+    with pytest.raises(A.AuditWriteError, match="never overwritten"):
+        A.main(base + ["--name", "run1"])
+    assert os.listdir(str(tmp_path / "x")) == []
+    ident = tmp_path / "id.json"
+    ident.write_text('{"source": "s", "patient_of": {"1": "P1", "1": "P2"}}')
+    with pytest.raises(A.AuditError, match="duplicate"):
+        A.main(base + ["--name", "run2", "--identity", str(ident)])
+    assert os.listdir(str(tmp_path / "x")) == []
