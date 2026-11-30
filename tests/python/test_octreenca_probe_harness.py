@@ -93,8 +93,10 @@ def test_write_evidence_replaces_nonfinite_record_with_fail(tmp_path):
     out = tmp_path / "evidence.json"
     rec = dict(_passing_record(), probe="octreenca-1b-cpu", schema=2, outcome="PASS",
                dice_end=float("nan"))
-    H.write_evidence(str(out), rec)
+    final = H.write_evidence(str(out), rec)
     data = json.loads(out.read_text())
+    assert data == final                         # the returned record is the written record
+    assert H.exit_status_for(final) == 2         # and drives the exit status
     assert data["outcome"] == "FAIL"
     assert data["error_category"] == "nonfinite-evidence"
     assert "dice_end" in data["error_detail"]
@@ -231,3 +233,106 @@ def test_interactive_input_is_refused(monkeypatch):
     with pytest.raises(EOFError):
         input("continue? ")
     sys.stdin.close()
+
+
+# --- one consistent final outcome (review round 2, F3) ------------------------------
+
+def test_finalize_decides_the_outcome_itself():
+    rec = _passing_record()
+    rec["outcome"] = "FAIL"                      # a stale value is not trusted
+    assert H.finalize_record(rec)["outcome"] == "PASS"
+    rec["steps_completed"] = 3
+    rec["outcome"] = "PASS"
+    assert H.finalize_record(rec)["outcome"] == "FAIL"
+
+
+@pytest.mark.parametrize("outcome,stage,code", [("PASS", None, 0), ("PARTIAL", None, 1),
+                                                ("FAIL", "train", 2), ("FAIL", "preflight", 3),
+                                                ("WEIRD", None, 2), (None, None, 2)])
+def test_exit_status_for(outcome, stage, code):
+    assert H.exit_status_for({"outcome": outcome, "error_stage": stage}) == code
+
+
+def _evidence(tmp_path, **changes):
+    rec = dict(_passing_record(), peak_rss_bytes=10 ** 9, wall_seconds=600.0)
+    rec.update(changes)
+    rec["outcome"] = H.decide_outcome(rec)
+    path = tmp_path / "evidence.json"
+    path.write_text(json.dumps(rec))
+    return str(path), rec
+
+
+def test_verify_accepts_consistent_pass_and_partial(tmp_path):
+    path, _ = _evidence(tmp_path)
+    r = H.verify_result(path, 0, "exited", 650)
+    assert r["final_outcome"] == "PASS" and r["reasons"] == []
+    assert r["summary"]["dice_end"] == 0.8 and r["summary"]["checks"]["final_budget"] is True
+    (tmp_path / "p").mkdir()
+    path, _ = _evidence(tmp_path / "p", dice_end=0.3)
+    assert H.verify_result(path, 1, "exited", 650)["final_outcome"] == "PARTIAL"
+
+
+@pytest.mark.parametrize("rc,termination,wall", [
+    (1, "exited", 650),            # PASS evidence with PARTIAL exit status
+    (2, "exited", 650),
+    (0, "timeout", 1800),
+    (0, "memory-limit", 650),
+    (0, "not-terminated", 650),
+    (0, "exited", 1801),           # beyond the hard limit
+])
+def test_verify_rejects_mismatch_or_external_termination(tmp_path, rc, termination, wall):
+    path, _ = _evidence(tmp_path)
+    assert H.verify_result(path, rc, termination, wall)["final_outcome"] == "FAIL"
+
+
+def test_verify_rejects_partial_with_zero_exit(tmp_path):
+    path, _ = _evidence(tmp_path, dice_end=0.3)
+    assert H.verify_result(path, 0, "exited", 650)["final_outcome"] == "FAIL"
+
+
+def test_verify_rejects_claim_not_supported_by_checks(tmp_path):
+    path = tmp_path / "evidence.json"
+    rec = dict(_passing_record(), peak_rss_bytes=10 ** 9)
+    del rec["checks"]["optimizer_update"]
+    rec["outcome"] = "PASS"
+    path.write_text(json.dumps(rec))
+    r = H.verify_result(str(path), 0, "exited", 650)
+    assert r["final_outcome"] == "FAIL" and "outcome does not follow" in r["reasons"][0]
+
+
+def test_verify_rejects_memory_above_limit(tmp_path):
+    path, _ = _evidence(tmp_path, peak_rss_bytes=H.MAX_RSS_BYTES + 1)
+    assert H.verify_result(path, 0, "exited", 650)["final_outcome"] == "FAIL"
+
+
+@pytest.mark.parametrize("content", ['{"outcome": "PASS", "x": NaN}', '["PASS"]', "not json",
+                                     '{"outcome": "SUCCESS"}', "", '{"outcome": "PASS"}'])
+def test_verify_rejects_malformed_or_unknown_evidence(tmp_path, content):
+    path = tmp_path / "evidence.json"
+    path.write_text(content)
+    assert H.verify_result(str(path), 0, "exited", 650)["final_outcome"] == "FAIL"
+
+
+def test_verify_rejects_missing_symlinked_and_oversized_evidence(tmp_path):
+    assert H.verify_result(str(tmp_path / "absent.json"), 0, "exited", 650)["final_outcome"] == "FAIL"
+    real, _ = _evidence(tmp_path)
+    link = tmp_path / "link.json"
+    link.symlink_to(real)
+    assert H.verify_result(str(link), 0, "exited", 650)["final_outcome"] == "FAIL"
+    big = tmp_path / "big.json"
+    big.write_text('{"outcome": "FAIL", "pad": "' + "x" * H.MAX_EVIDENCE_BYTES + '"}')
+    assert H.verify_result(str(big), 2, "exited", 650)["final_outcome"] == "FAIL"
+
+
+def test_verify_fail_evidence_stays_fail(tmp_path):
+    path, _ = _evidence(tmp_path, error_category="runtime", error_stage="train")
+    assert H.verify_result(path, 2, "exited", 650)["final_outcome"] == "FAIL"
+
+
+def test_public_summary_drops_unexpected_content():
+    rec = dict(_passing_record(), error_type="Weird\nline", python="3.11.9",
+               harness_sha256="a" * 64, upstream_commit=H.UPSTREAM_COMMIT,
+               extra_field="/home/someone/secret", stub_touches=["a", "b"])
+    s = H.public_summary(rec)
+    assert "error_type" not in s and "extra_field" not in s and "stub_touches" not in s
+    assert s["python"] == "3.11.9" and s["stub_touch_count"] == 2

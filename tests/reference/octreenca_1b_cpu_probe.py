@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Stage 1B CPU probe for the licensed upstream OctreeNCA (issue #20, D18).
 
-Run by hand only, ONCE, through scripts/proposed/run_octreenca_1b_cpu_probe.sh,
-which supplies the OS-level isolation: no network namespace egress, an
-enforced 4 GiB memory cgroup, a 30 minute external timeout, an unprivileged
-user with an empty environment, and private paths hidden. The checks in this
-file are cooperative and exist for reporting; they are not the isolation.
-Not part of pytest's testpaths, the dev lock or CI (its helpers are tested,
-without torch, by tests/python/test_octreenca_probe_harness.py).
+Run ONCE, only through .github/workflows/stage1b-cpu-probe.yml: a fresh
+GitHub-hosted runner with the probe under a transient systemd service that
+supplies the isolation (no network, no devices, dynamic unprivileged user,
+4 GiB memory without swap, 1800 s hard limit). The checks in this file are
+cooperative and exist for reporting; they are not the isolation. The
+"verify" subcommand is the supervisor-side final outcome check. Not part of
+pytest's testpaths, the dev lock or CI (its helpers are tested, without
+torch, by tests/python/test_octreenca_probe_harness.py).
 
 The probe imports the actual OctreeNCA model class (OctreeNCA3DPatch2) and the
 Dice+BCE loss path (WeightedLosses) from a SEPARATE upstream checkout pinned at
@@ -42,6 +43,7 @@ import platform
 import random
 import re
 import resource
+import stat
 import subprocess
 import sys
 import time
@@ -55,8 +57,8 @@ SEED = 42
 STEPS = 100                      # total training steps, including step 1
 LR = 0.0016                      # upstream nca trainer config
 BETAS = (0.9, 0.99)              # upstream nca trainer config
-MAX_SECONDS = 29 * 60            # cooperative; the launcher enforces 30 min
-MAX_RSS_BYTES = 4 * 1024 ** 3    # cooperative; the launcher enforces the cgroup
+MAX_SECONDS = 29 * 60            # cooperative; systemd enforces 1800 s
+MAX_RSS_BYTES = 4 * 1024 ** 3    # cooperative; systemd enforces MemoryMax
 MAX_THREADS = 4
 PASS_LOSS_RATIO = 0.7
 PASS_DICE = 0.5
@@ -343,7 +345,14 @@ def decide_outcome(record):
     return "PARTIAL"
 
 
-def write_evidence(out, record):
+def finalize_record(record):
+    """Return the one record that is written, printed and used for the exit status.
+
+    The outcome is decided here. A NaN or infinite value anywhere replaces the
+    record with a minimal FAIL record.
+    """
+    record = dict(record)
+    record["outcome"] = decide_outcome(record)
     try:
         finite_or_reject(record)
     except ValueError as e:
@@ -351,10 +360,122 @@ def write_evidence(out, record):
                                              "bowelnca_commit", "steps_completed")}
         record.update({"outcome": "FAIL", "error_stage": "evidence",
                        "error_category": "nonfinite-evidence", "error_detail": str(e)})
+    return record
+
+
+def exit_status_for(record):
+    if record.get("outcome") == "FAIL" and record.get("error_stage") == "preflight":
+        return 3
+    return {"PASS": 0, "PARTIAL": 1}.get(record.get("outcome"), 2)
+
+
+def write_evidence(out, record):
+    """Finalize, then write strict JSON exclusively (mode 0600). Returns the final record."""
+    final = finalize_record(record)
+    text = json.dumps(final, indent=1, sort_keys=True, allow_nan=False) + "\n"
     fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as f:
-        json.dump(record, f, indent=1, sort_keys=True, allow_nan=False)
-        f.write("\n")
+        f.write(text)
+    return final
+
+
+MAX_EVIDENCE_BYTES = 1 << 20
+TIME_LIMIT_SECONDS = 30 * 60
+
+
+def _reject_constant(name):
+    raise ValueError(f"non-standard JSON constant {name}")
+
+
+def verify_result(evidence_path, exit_status, termination, wall_seconds):
+    """Supervisor-side final outcome; the probe's output is untrusted data.
+
+    PASS needs exit status 0 and PARTIAL needs 1; the supervisor must report a
+    normal exit within the time limit; the evidence must be a regular, bounded,
+    strict-JSON file whose recorded outcome matches the predeclared rule applied
+    to its own fields and whose peak memory is within the limit. Anything
+    else, including missing or malformed evidence, is FAIL.
+    """
+    reasons = []
+    if termination != "exited":
+        reasons.append(f"external termination: {termination}")
+    if not isinstance(wall_seconds, (int, float)) or not 0 <= wall_seconds <= TIME_LIMIT_SECONDS:
+        reasons.append("wall time outside the limit")
+    record = None
+    try:
+        st = os.lstat(evidence_path)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("evidence is not a regular file")
+        if st.st_size > MAX_EVIDENCE_BYTES:
+            raise ValueError("evidence is too large")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(evidence_path, flags)
+        with os.fdopen(fd, "rb") as f:
+            raw = f.read(MAX_EVIDENCE_BYTES + 1)
+        if len(raw) > MAX_EVIDENCE_BYTES:
+            raise ValueError("evidence is too large")
+        record = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
+        if not isinstance(record, dict):
+            raise ValueError("evidence is not a JSON object")
+    except (OSError, ValueError, UnicodeDecodeError) as e:
+        reasons.append(f"evidence unusable: {type(e).__name__}")
+        record = None
+    claimed = record.get("outcome") if record else None
+    if record is not None:
+        if claimed not in ("PASS", "PARTIAL", "FAIL"):
+            reasons.append("unknown outcome")
+        elif claimed != "FAIL" and decide_outcome(record) != claimed:
+            reasons.append("outcome does not follow from the recorded checks")
+        rss = record.get("peak_rss_bytes")
+        if claimed in ("PASS", "PARTIAL") and (not isinstance(rss, int) or not 0 < rss <= MAX_RSS_BYTES):
+            reasons.append("peak memory missing or above the limit")
+        if claimed in ("PASS", "PARTIAL") and exit_status != exit_status_for(record):
+            reasons.append("exit status does not match the outcome")
+    final = claimed if (not reasons and claimed in ("PASS", "PARTIAL", "FAIL")) else "FAIL"
+    return {"final_outcome": final, "claimed_outcome": claimed, "exit_status": exit_status,
+            "termination": termination, "reasons": reasons,
+            "summary": public_summary(record) if record is not None else None}
+
+
+SUMMARY_KEYS = ("steps_completed", "dice_start", "dice_end", "loss_first10_mean",
+                "loss_last10_mean", "loss_ratio", "parameters", "seconds_per_step_median",
+                "peak_rss_bytes", "wall_seconds", "threads", "cpu_count", "python",
+                "error_stage", "error_type", "error_category", "harness_sha256",
+                "lock_sha256", "upstream_commit", "bowelnca_commit", "model_class",
+                "backbone_class")
+
+
+def _plain(v):
+    if isinstance(v, bool) or v is None:
+        return True
+    if isinstance(v, (int, float)):
+        return math.isfinite(v)
+    return isinstance(v, str) and len(v) <= 80 and re.fullmatch(r"[A-Za-z0-9 ._+:/-]*", v) is not None
+
+
+def public_summary(record):
+    """Whitelisted, plain fields only: untrusted evidence never reaches a log verbatim."""
+    out = {k: record[k] for k in SUMMARY_KEYS if k in record and _plain(record[k])}
+    checks = record.get("checks")
+    if isinstance(checks, dict):
+        out["checks"] = {k: v for k, v in checks.items()
+                         if isinstance(k, str) and _plain(k) and isinstance(v, bool)}
+    touches = record.get("stub_touches")
+    if isinstance(touches, list):
+        out["stub_touch_count"] = len(touches)
+    return out
+
+
+def verify_main(argv):
+    ap = argparse.ArgumentParser(prog="octreenca_1b_cpu_probe.py verify")
+    ap.add_argument("--evidence", required=True)
+    ap.add_argument("--exit-status", required=True, type=int)
+    ap.add_argument("--termination", required=True)
+    ap.add_argument("--wall-seconds", required=True, type=float)
+    a = ap.parse_args(argv)
+    result = verify_result(a.evidence, a.exit_status, a.termination, a.wall_seconds)
+    print(json.dumps(result, sort_keys=True, allow_nan=False))
+    return {"PASS": 0, "PARTIAL": 1}.get(result["final_outcome"], 2)
 
 
 def main():
@@ -567,14 +688,14 @@ def main():
     record["stub_touches"] = sorted(set(STUB_TOUCHES))
     record["peak_rss_bytes"] = peak_rss_bytes()
     record["wall_seconds"] = time.monotonic() - t0
-    record["outcome"] = decide_outcome(record)
-    write_evidence(out, record)
-    print(json.dumps({k: record.get(k) for k in ("outcome", "steps_completed", "dice_start",
-                      "dice_end", "loss_ratio", "error_stage", "error_category")}))
-    if record.get("error_stage") == "preflight":
-        return 3
-    return {"PASS": 0, "PARTIAL": 1}.get(record["outcome"], 2)
+    final = write_evidence(out, record)
+    print(json.dumps({k: final.get(k) for k in ("outcome", "steps_completed", "dice_start",
+                      "dice_end", "loss_ratio", "error_stage", "error_category")},
+                     allow_nan=False))
+    return exit_status_for(final)
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["verify"]:
+        sys.exit(verify_main(sys.argv[2:]))
     sys.exit(main())

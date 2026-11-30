@@ -18,8 +18,9 @@ acquisition and paid compute need separate authorization.
   evaluation at module top level. The probe itself is not in pytest's testpaths, the dev
   lock or CI; its helpers are tested without torch or upstream code by
   `tests/python/test_octreenca_probe_harness.py`.
-- **Launcher:** `scripts/proposed/run_octreenca_1b_cpu_probe.sh` (setup, run, cleanup),
-  which supplies the isolation and the external limits.
+- **Execution environment:** `.github/workflows/stage1b-cpu-probe.yml`, a one-shot job on
+  a fresh GitHub-hosted runner, with the probe under a transient systemd service. Existing
+  supervisors supply the isolation and the limits; this repository adds no sandbox code.
 - **Data:** one synthetic phantom generated in memory (a bright ellipsoid plus a tube on
   a dim noisy background). No datasets, checkpoints, deserialization, network, GPU or
   logging service.
@@ -103,34 +104,42 @@ unpatched coarsest level.
 |---|---|
 | **PASS** | All checks pass, the mean loss of the last 10 steps is at most 0.7 × the mean of the first 10, and the final evaluation Dice is at least 0.5 |
 | **PARTIAL** | All plumbing checks pass but an overfit criterion is missed. Reported as such; no second run without new authorization |
-| **FAIL** | A check, numerical guard, stub use or budget fails, fewer than 100 steps complete, the evidence holds a nonfinite value, or the launcher reports an external termination |
+| **FAIL** | A check, numerical guard, stub use or budget fails, fewer than 100 steps complete, the evidence holds a nonfinite value, the supervisor reports an external termination, or the exit status does not match the outcome |
 
-### Budget and isolation (enforced by the launcher, not by the harness)
+### Budget and isolation (enforced by existing supervisors, not by the harness)
 
-`scripts/proposed/run_octreenca_1b_cpu_probe.sh` enforces the bounds at the OS level.
+The probe runs on a fresh, disposable GitHub-hosted runner VM (standard runner, public
+repository, so zero charge; CPU only). It never runs in an agent's container, which holds
+credentials. The workflow references no repository secrets, the job token is read-only
+(contents, plus actions read for the guard), and checkout does not persist credentials.
 The harness repeats the time and memory checks cooperatively for reporting only.
 
 | Bound | Enforcement |
 |---|---|
-| One run, no retry | `run` refuses if evidence or a launcher record already exists |
-| 30 minutes | `timeout --kill-after=30s 30m` around the whole namespace tree |
-| 4 GiB memory | A memory cgroup (v1 limit and swap limit, or v2 `memory.max` with swap 0); refuses if the limit does not read back, or if swap exists and cannot be limited |
-| No network egress | A new, empty network namespace (only a down loopback); refuses if any other interface is visible. Network is used only in `setup` |
-| No GPU | Refuses if a GPU device node exists; CPU-only torch build; `CUDA_VISIBLE_DEVICES` empty |
-| No credentials or private mounts | New mount and PID namespaces; tmpfs over `/root`, `/home`, `/tmp`, `/var/tmp`, `/mnt`, `/media`, `/opt` and `/run`; host processes invisible; the probe tree is read-only except its output directory |
-| Unprivileged | A dedicated system user with no capabilities, `no_new_privs`, `env -i` with only `PATH`, `HOME`, `TMPDIR`, locale and thread variables, and stdin from `/dev/null` |
-| Zero charge | Not verifiable by a script. The operator runs it in an ephemeral, zero-charge CPU session |
+| Owner trigger | `workflow_dispatch` only (no automatic trigger), and only on `main` by the repository owner. The probe files on `main` must be byte-identical to the accepted PR head given as input |
+| One run, no retry | Before anything executes, the job refuses a re-run attempt, or any earlier run of this workflow that was not skipped (GitHub's own run history is the marker). A refused, failed, cancelled or interrupted run needs new authorization |
+| 30 minutes | systemd `RuntimeMaxSec=1770` plus `TimeoutStopSec=30`: at most 1800 s including the kill grace. `KillMode=control-group` ends every probe process; the job checks the unit is gone before reading results |
+| 4 GiB memory | systemd `MemoryMax=4G` and `MemorySwapMax=0` on cgroup v2, after `swapoff -a` and a check that swap is 0 |
+| No network egress | systemd `PrivateNetwork=yes` for the probe. The network is used only in setup (checkout, upstream clone, hash-locked install) |
+| No GPU | systemd `PrivateDevices=yes`: the probe sees a minimal `/dev` with no GPU or other device nodes. CPU-only torch build; `CUDA_VISIBLE_DEVICES` empty. Standard runners have no GPU |
+| No credentials or private paths | systemd `DynamicUser=yes` (a transient unprivileged user), `ProtectHome=yes`, `ProtectSystem=strict`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, a clean unit environment and stdin from `/dev/null` |
 
-The sandbox is a disposable container run as root, because namespaces and cgroups need
-it. That container also holds the agent's own credentials, so isolation comes from the
-namespaces, the unprivileged user and the empty environment above. If the host cannot
-create them, the launcher refuses rather than running unbounded. Nothing persists except
-the sanitized evidence; `cleanup` removes the probe root and user.
+### Final outcome
 
-The launcher was exercised with a dummy payload in place of Python (not the probe): the
-payload saw an empty environment, empty hidden paths, only a down loopback, no
-capabilities, a read-only probe tree and stdin from `/dev/null`; a 3 second limit was
-reported as `timeout`, a 64 MiB limit as `memory-limit`, and a second `run` refused.
+The harness decides the outcome once (`finalize_record`), writes that record as strict
+JSON, prints it, and derives its exit status from it. The workflow then runs
+`octreenca_1b_cpu_probe.py verify` as the supervisor's check, treating the evidence as
+untrusted data. The final outcome is PASS only with exit status 0, and PARTIAL only with
+exit status 1, and only when all of these hold:
+
+- the supervisor reports a normal exit within 1800 s;
+- the evidence is a regular file (symlinks are not followed) of at most 1 MiB and strict
+  JSON;
+- its recorded outcome follows from its own recorded checks under the predeclared rule;
+- its peak memory is within 4 GiB.
+
+Anything else is FAIL, including missing, malformed or unknown evidence. Only
+whitelisted plain fields of the evidence are printed to the public job log.
 
 ### Failure handling
 
@@ -142,26 +151,28 @@ reported as `timeout`, a 64 MiB limit as `memory-limit`, and a second `run` refu
   instead of blocking.
 - The evidence file is created exclusively with mode 0600. A nonfinite value anywhere in
   it replaces the record with a minimal FAIL record.
-- The launcher classifies the termination as `exited`, `timeout`, `memory-limit` or
-  `signal`. Anything but `exited` is FAIL, also when no evidence JSON exists.
+- The workflow classifies the termination from systemd's result as `exited`, `timeout`,
+  `memory-limit`, `not-terminated` or another systemd result. Anything but `exited` is
+  FAIL, also when no evidence JSON exists.
 
 ## Execution (only after acceptance; one run)
 
-In a disposable, zero-charge CPU container, from a clean BowelNCA checkout at the
-reviewed commit `$SHA`, as root inside that container (no host or device privileges):
+After the reviewer accepts the exact head and the owner authorizes and performs the
+merge, the owner triggers the workflow once from `main` (Actions, "stage1b-cpu-probe",
+Run workflow) with the accepted PR head SHA as input. The workflow then:
 
-```bash
-bash scripts/proposed/run_octreenca_1b_cpu_probe.sh setup --repo "$PWD" --reviewed-commit "$SHA"
-bash scripts/proposed/run_octreenca_1b_cpu_probe.sh run
-# copy /srv/octprobe/out/evidence.json and launcher.json for the sanitized summary
-bash scripts/proposed/run_octreenca_1b_cpu_probe.sh cleanup
-```
+1. runs the one-shot guard;
+2. checks out `main`, verifies the harness, lock and workflow match the accepted head,
+   extracts the harness and lock with `git archive`, clones
+   upstream at the pin, and installs the lock into a root-owned venv with `pip --isolated
+   --require-hashes --no-deps --only-binary=:all:` and `pip check`;
+3. turns swap off and prints sanitized environment facts (kernel, CPU count, memory,
+   swap, systemd version, the count of host GPU nodes, Python version);
+4. runs the harness once as a transient systemd service with the bounds above;
+5. runs `verify` and prints the final outcome and the whitelisted summary.
 
-`setup` copies the harness and lock from the reviewed commit, clones upstream at the pin,
-and installs the lock into a venv with `pip --isolated --require-hashes --no-deps
---only-binary=:all:` and `pip check`, then makes the tree root-owned and read-only.
-`run` executes the harness once inside the bounds above. Exit status: 0 PASS, 1 PARTIAL,
-2 FAIL, 3 refusal.
+The job fails unless the final outcome is PASS or PARTIAL. Harness exit status: 0 PASS,
+1 PARTIAL, 2 FAIL, 3 preflight refusal.
 
 The evidence JSON records:
 
@@ -174,9 +185,10 @@ The evidence JSON records:
   of the lock;
 - on failure, the stage, exception type and category.
 
-`launcher.json` adds the termination class, exit status, wall time, the enforced limits,
-the cgroup's peak usage and OOM-kill count.
+The job log adds systemd's result, runtime and memory peak, the termination class, the
+exit status and the wall time.
 
-It records no hostnames, user names or absolute paths. A sanitized summary is posted on
-issue #20. Any constraint 10 fields not covered by the JSON are recorded by hand. No
+It records no hostnames, user names or absolute paths. The full evidence file stays on
+the runner VM and is discarded with it; the whitelisted summary in the job log, and a
+sanitized summary posted on issue #20, are the record. Any constraint 10 fields not covered by the JSON are recorded by hand. No
 weights, logs or upstream files are committed.
