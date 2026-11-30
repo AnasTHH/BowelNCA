@@ -4,17 +4,17 @@ summary: Feature-augmented OctreeNCA for jejunum-ileum MRI segmentation (researc
 state: active
 health: yellow
 phase: Stage 1A (Xavier environment) plus D19 synthetic-only CPU development; Stage 1B preparation
-focus: OctreeNCA licensing record (D12/D17, issue #20) in review; D19 P8 run manifests (issue #19); D33 final HD95 rules (issue #15).
+focus: Stage 1B CPU probe recipe and reference lock (issue #20) in review; D19 P8 run manifests (issue #19); D33 final HD95 rules (issue #15).
 next:
-  - Review the D12/D17 licensing record (issue #20), then the Stage 1B reproduction proposal under D18
+  - Review the Stage 1B reference lock and CPU probe recipe (issue #20), then run the one authorized synthetic CPU probe
   - Stage 1A: merge the D22 execution record, then run the core install and bounded CUDA smoke test on the Xavier (D21 and W2 done 2026-11-30)
   - Complete D19 P8 (issue #19) and the final D33 HD95 rules (issue #15); confirm the provisional D29 strata
 blockers:
-  - Stage 1B also needs its reproduction proposal accepted plus separate compute and data permissions (D18)
-waiting_on: Anas (Stage 1A administration, review of the licensing record)
-target: Stage 1B reproduction proposal after the licensing record is accepted
+  - Stage 1B GPU phases need a confirmed GPU host, compute caps and dataset authorization (D18); the scientific lead decides the reproduction tolerance and any feasibility-first exception
+waiting_on: Anas (Stage 1A administration, Stage 1B GPU host and data decisions); scientific lead (Stage 1B exception)
+target: first functioning OctreeNCA model run (Stage 1B CPU probe, then GPU checks)
 updated: 2026-11-30
-updated_by: Claude (licensing record for issue #20; D21 executed, W2 passed, D22 execution reference proposed; Anas to confirm)
+updated_by: Claude (D12/D17 merged; Stage 1B lock and CPU probe recipe for issue #20; Anas to confirm)
 ---
 
 ## Where we are
@@ -31,9 +31,9 @@ D33 (owner-reported, 30 Nov 2026) accepts the HD95 convention and penalizes empt
 worst-case diagonal; its implementation merged on 2026-11-30 at `5adbac8`. The remaining HD95 rules
 (issue #15) are implemented separately; HD95 stays provisional until then. P8 (issue #19) is in progress.
 The upstream OctreeNCA repository added an MIT license at commit `0131eeb`, whose only change on top
-of the Stage 0 commit is that file. The record resolving D12 and satisfying D17 ahead of the 16 Dec
-deadline (`reports/license_review.md`) is in review; upstream stays a separate pinned checkout.
-Health is yellow because no model run exists yet and Stage 1B still needs its proposal and permissions. The D32 amendment
+of the Stage 0 commit is that file. D12 is resolved and D17 satisfied (PR #21, merged 2026-11-30 at `aa214ac`);
+upstream stays a separate pinned checkout. The phased Stage 1B plan was conditionally accepted; its CPU probe recipe is in review.
+Health is yellow because no model run exists yet and the Stage 1B GPU phases still need permissions. The D32 amendment
 (owner-reported, 28 Nov 2026) was merged on 2026-11-29 (PR #11; issue #8 closed): no separate data
 steward is needed, the owner holds the restricted data role and the scientific lead approves the
 audit and split. D32 does not authorize Stage 2. Stage 2 entry conditions are not yet verified: dataset rights, applicable institutional policy and practical access isolation (DATA_GOVERNANCE.md).
@@ -44,7 +44,7 @@ audit and split. D32 does not authorize Stage 2. Stage 2 entry conditions are no
 | --- | --- | --- |
 | 0 Jetson inventory and toolchain proposal | done | Approved 2026-11-26 |
 | 1A Xavier environment | in progress: D21 and W2 done 2026-11-30; D22 record proposed | Review before 1B |
-| 1B Upstream reproduction | planned | License record (D12/D17) in review; reproduction proposal, D18 environment, compute and data permissions |
+| 1B Upstream reproduction | in preparation (CPU probe recipe in review) | D12/D17 done; GPU host, compute caps, dataset authorization; reproduction tolerance or approved exception |
 | 2 Data audit and patient-disjoint split | planned | Owner audit and split, approved by the scientific lead (D32) |
 | 3 GPU benchmark pilot | planned | Requires 1B and 2 |
 | 4 to 6 Arm screen, design freeze, learning curve | planned | Scientific review, separate HPC approval |

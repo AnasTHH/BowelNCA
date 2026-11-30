@@ -298,5 +298,22 @@ for c in 'accept|env/reference/requirements-hd95-reference.in|monai==1.6.1' \
   expect "$want" "D33 reference allowlist $path" "$dir"; extra=$((extra + 1))
 done
 
+# Stage 1B (issue #20): the OctreeNCA CPU probe allowlist covers exactly two files.
+for c in 'accept|env/reference/requirements-octreenca-1b.in|einops==0.8.1' \
+         'accept|env/reference/requirements-octreenca-1b.lock|einops==0.8.1 --hash=sha256:00' \
+         'reject|env/reference/requirements-octreenca-1b.txt|einops' \
+         'reject|env/reference/requirements-octreenca-1b.in.bak|einops' \
+         'reject|env/reference/requirements-octreenca-1b.lock2|einops' \
+         'reject|env/reference/requirements-octreenca-1b-gpu.lock|einops' \
+         'reject|env/reference/requirements-octreenca.lock|einops' \
+         'reject|env/reference/sub/requirements-octreenca-1b.lock|einops' \
+         'reject|env/requirements-octreenca-1b.lock|einops' \
+         'reject|xenv/reference/requirements-octreenca-1b.lock|einops'; do
+  want="${c%%|*}"; rest="${c#*|}"; path="${rest%%|*}"; content="${rest#*|}"
+  dir="$work/s1bref"; new_fixture_repo "$dir"; mkdir -p "$dir/$(dirname "$path")"
+  printf '%s\n' "$content" > "$dir/$path"; git -C "$dir" add -A
+  expect "$want" "Stage 1B reference allowlist $path" "$dir"; extra=$((extra + 1))
+done
+
 if [ "$fail" -ne 0 ]; then exit 1; fi
 printf 'PASS: repository policy rejects all %d synthetic violations, the private-identifier cases and %d correction cases, and accepts clean content\n' "${#cases[@]}" "$extra"
