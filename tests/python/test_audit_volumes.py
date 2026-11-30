@@ -793,3 +793,94 @@ def test_cli_limits_file_is_validated_and_applied(tmp_path):
     assert A.main(base + ["--limits", str(lim)]) == 2
     got = A.read_private_audit(str(tmp_path / "out"), "run1")
     assert got["limits"]["max_working_bytes"] == 1000
+
+
+# --------------------------------------------------------------------------
+# S2-2 follow-ups and end-to-end consumption (review of b5b14e8)
+# --------------------------------------------------------------------------
+
+
+def test_pre_decode_block_reports_the_inventory_denominator(tmp_path):
+    info = _extracted(tmp_path)
+    with open(os.path.join(info.extracted_root, "README.txt"), "a") as f:
+        f.write("x")
+    cov = A.run_audit(info.extracted_root, LAYOUT, archive=info)["coverage"]
+    assert cov["volumes_inventoried"] == 4 and cov["volumes_attempted"] == 0
+    assert cov["volumes_opened_ok"] == 0
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda r: (r / "notes.bin").write_bytes(b"x"),                       # unexpected file
+    lambda r: os.remove(str(r / "labels" / "2.nii.gz")),                 # image without label
+])
+def test_fatal_layout_findings_leave_no_established_match(tmp_path, mutate):
+    root = _tree(tmp_path, 3)
+    mutate(root)
+    audit = A.run_audit(str(root), LAYOUT)
+    assert audit["status"] == A.STATUS_BLOCKED
+    assert audit["coverage"]["layout_complete"] is False
+    assert set(audit["counts_match_report"].values()) == {None}
+    assert not audit["coverage"]["pair_accounting_complete"]
+    assert "Layout complete: **no**" in A.public_summary(audit)
+
+
+def _small(i, shape=(6, 6, 4)):
+    rng = np.random.default_rng(5000 + i)
+    return rng.normal(100.0, 20.0, shape).astype(np.float32)
+
+
+def test_end_to_end_synthetic_audit_to_split_and_transfer(tmp_path):
+    from bowelnca import splits as P7
+    from bowelnca import stage2 as S2
+    aff = np.diag([0.78125, 0.78125, 3.0, 1.0])
+    lab = np.zeros((6, 6, 4), np.uint8)
+    lab[2:4, 2:4, 1:3] = 3
+    root = tmp_path / "src"
+    for i in range(1, 103):
+        _save(str(root / "images" / ("%d.nii.gz" % i)), _small(i), aff)
+        _save(str(root / "labels" / ("%d.nii.gz" % i)), lab, aff)
+    _copy(root, 1, 103)                                  # one exact duplicate group
+    _save(str(root / "second_labels" / "5_v2.nii.gz"), lab, aff)
+    (root / "README.txt").write_text("synthetic")
+    arc = tmp_path / "a.zip"
+    _zip_tree(root, arc)
+    (tmp_path / "x").mkdir()
+    with open(str(arc), "rb") as f:
+        md5 = hashlib.md5(f.read()).hexdigest()
+    info = A.extract_archive(str(arc), str(tmp_path / "x"), published_md5=md5)
+    patients = {str(i): "P%03d" % i for i in range(1, 103)}
+    patients["103"] = "P001"
+    audit = A.run_audit(info.extracted_root, LAYOUT, archive=info,
+                        identity=A.IdentityEvidence("synthetic", patients))
+    assert audit["status"] == A.STATUS_REVIEW
+    assert audit["counts_match_report"]["unique_images"] is True     # 102 established within method
+    data, _ = A.audit_bytes(audit)
+    rec = S2.Reconciliation(
+        reference="synthetic-recon", dataset_version="synthetic-v1",
+        canonical_rule="lowest_numeric_case_id", canonical_of_group={"dup001": "1"},
+        in_plane_axes="RA",
+        accepted_count_exceptions=("image_label_pairs", "duplicate_image_groups", "excluded_files"))
+    res = S2.build_real_split(data, rec, allow_synthetic_audit=True)
+    P7.validate_split_manifest(res.manifest_bytes(), res.sidecar_bytes())
+    assert {tuple(r.in_plane_spacing_mm) for r in res.audit.records} == {("0.78125", "0.78125")}
+    tbytes, tside = S2.build_transfer_manifest(res, data, rec, allow_synthetic_audit=True)
+    files = json.loads(tbytes)["files"]
+    assert len(files) == 100 and not any(f["path"].startswith("second_labels/") for f in files)
+    # Deliver exactly the development files and verify against the trusted split and audit.
+    dest = tmp_path / "delivered"
+    for f in files:
+        p = dest / f["path"]
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(os.path.join(info.extracted_root, *f["path"].split("/")), "rb") as src:
+            p.write_bytes(src.read())
+    assert S2.verify_transfer_tree(str(dest), tbytes, tside, res, data, rec,
+                                    allow_synthetic_audit=True) == 100
+    with open(str(dest / files[0]["path"]), "ab") as f:
+        f.write(b"x")
+    with pytest.raises(S2.TransferMismatchError, match="1 delivered file"):
+        S2.verify_transfer_tree(str(dest), tbytes, tside, res, data, rec,
+                                    allow_synthetic_audit=True)
+    # A blocked audit of the same tree is never consumed.
+    blocked = dict(audit, status=A.STATUS_BLOCKED)
+    with pytest.raises(S2.ReconciliationError, match="blocked"):
+        S2.build_real_split(A.audit_bytes(blocked)[0], rec, allow_synthetic_audit=True)

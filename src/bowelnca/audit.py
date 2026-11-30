@@ -60,7 +60,7 @@ from bowelnca import labels as _labels
 from bowelnca import metrics as _metrics
 from bowelnca import splits as _splits
 
-AUDIT_TOOL_VERSION = "bowelnca.audit/1.2.0"
+AUDIT_TOOL_VERSION = "bowelnca.audit/1.3.0"
 AUDIT_SCHEMA_VERSION = "bowelnca.dataset-audit/2"
 VOXEL_DIGEST_VERSION = "bowelnca.audit.voxels/1"
 DECODED_DIGEST_VERSION = "bowelnca.audit.decoded/1"
@@ -1503,6 +1503,11 @@ def _counts(ctx, inv, cases, groups, decoded, near, binding):
         "near_duplicate_pairs": len(near),
     }
     extraction_ok = binding is None or binding["verified"]
+    # A fatal layout finding (ambiguous, unexpected, repeated or unpaired
+    # files) means the classified files are only a subset of the archive, so
+    # no quantity is established as a full-archive reconciliation.
+    layout_complete = not any(f["severity"] == SEVERITY_FATAL for f in inv.findings)
+    extraction_ok = extraction_ok and layout_complete
     images_complete = extraction_ok and images_ok == len(inv.images)
     labels_complete = extraction_ok and labels_ok == len(inv.labels)
     pair_complete = images_complete and labels_complete and pairs_all_verified
@@ -1518,8 +1523,11 @@ def _counts(ctx, inv, cases, groups, decoded, near, binding):
     matches = {k: (counts[k] == v if established[k] else None) for k, v in REPORTED_COUNTS.items()}
     coverage = dict(lim)
     coverage.update({
-        "volumes_inventoried": len(ctx.facts),
+        "volumes_inventoried": (len(inv.images) + len(inv.labels)
+                                + sum(len(v) for v in inv.alternates.values())),
+        "volumes_attempted": len(ctx.facts),
         "volumes_opened_ok": len(ctx.ok),
+        "layout_complete": layout_complete,
         "extraction_verified": None if binding is None else binding["verified"],
         "pair_accounting_complete": pair_complete,
         "exact_group_accounting_complete": exact_complete,
@@ -1732,9 +1740,12 @@ def public_summary(audit):
         "- Extraction re-verified before decoding: %s" % (
             "not applicable" if cov["extraction_verified"] is None
             else ("yes" if cov["extraction_verified"] else "**no** (nothing decoded)")),
-        "- Volumes opened %d of %d; pair accounting complete: %s; exact-group accounting "
+        "- Layout complete: %s; volumes opened %d of %d inventoried (%d attempted)" % (
+            yn(cov["layout_complete"]), cov["volumes_opened_ok"], cov["volumes_inventoried"],
+            cov["volumes_attempted"]),
+        "- Pair accounting complete: %s; exact-group accounting "
         "complete: %s; decoded-equal check complete: %s" % (
-            cov["volumes_opened_ok"], cov["volumes_inventoried"], yn(cov["pair_accounting_complete"]),
+            yn(cov["pair_accounting_complete"]),
             yn(cov["exact_group_accounting_complete"]), yn(cov["decoded_equal_check_complete"])),
         "- Near-duplicate evidence: %s (complete within method: %s); duplicate investigation "
         "exhaustive: no; unique-image count established: %s" % (

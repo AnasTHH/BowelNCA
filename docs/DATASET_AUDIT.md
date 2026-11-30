@@ -1,6 +1,6 @@
 # Dataset duplicate and identity audit tooling (Stage 2, S2-1)
 
-`bowelnca.audit` (tool version `bowelnca.audit/1.2.0`) is the tool the project owner runs, in the restricted data role (D32), to re-derive the reported duplicate findings (plan v1.2 section 3.2) before any split. This repository develops and tests it **on synthetic NIfTI volumes only** (issue #29; owner authorization of S2-1, 30 Nov 2026).
+`bowelnca.audit` (tool version `bowelnca.audit/1.3.0`) is the tool the project owner runs, in the restricted data role (D32), to re-derive the reported duplicate findings (plan v1.2 section 3.2) before any split. This repository develops and tests it **on synthetic NIfTI volumes only** (issue #29; owner authorization of S2-1, 30 Nov 2026).
 
 > **No real data here.** No agent and no CI job downloads, opens, processes or transfers the dataset. The owner runs the real audit in verified restricted storage, after the S2-0 stop conditions are recorded and separate entry authority exists. A real audit holds real identifiers, paths and digests, so its output is private by protocol (D31).
 
@@ -128,6 +128,8 @@ At most two volumes are resident at a time. The first pass records facts and dig
   - `decoded_equal_candidates` and `near_duplicate_pairs`: the number of entries in the corresponding lists.
 - **`coverage`** has no single "complete" flag. It records each limitation counter (refused comparisons, undefined correlations, images with a unique shape that were not screened, images without a decoded digest, unconfirmed exact-group and near-duplicate comparisons, pairs screened, whether the screen finished) and separately scoped results:
   - `extraction_verified`: `null` without an archive.
+  - `layout_complete`: no fatal layout finding (ambiguous, unexpected, repeated or unpaired files, invalid IDs). When it is `false`, the classified files are only a subset of the archive, so every scoped result below is `false` and every report match is `null`; no subset count is presented as a full-archive reconciliation.
+  - `volumes_inventoried` (images, labels and alternate labels the layout classified), `volumes_attempted` (volumes the audit tried to open; 0 when the extraction check blocks before decoding) and `volumes_opened_ok`.
   - `pair_accounting_complete`: every inventoried image and label opened and every pair's geometry was verified.
   - `exact_group_accounting_complete`: every inventoried image opened and every exact-group candidate was confirmed.
   - `decoded_equal_check_complete`: exact accounting is complete and every image has a decoded digest.
@@ -187,6 +189,8 @@ A test checks that alphanumeric case IDs, patient IDs, layout directories, file 
 - restricted-run binding and tamper detection;
 - the private pair round trip, an injected second-file failure, a lost race and tampered reads;
 - the command line refusing an existing output and duplicate-key identity before extraction.
+
+Tool 1.3.0 (S2-2) adds regressions for the inventory denominator on a pre-decode block, fatal layout findings leaving no established match, and an end-to-end synthetic audit consumed by `bowelnca.stage2` (see [`STAGE2_SPLIT_AND_TRANSFER.md`](STAGE2_SPLIT_AND_TRANSFER.md)). Consumers refuse a blocked audit whatever its count matches say.
 
 Round three adds regressions for:
 - a recorded verified extraction;
