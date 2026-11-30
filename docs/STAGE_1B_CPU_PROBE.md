@@ -7,6 +7,11 @@ authorized **one** isolated, zero-cost synthetic CPU execution, which may run on
 independent acceptance of the exact pins and of this recipe. GPU execution, dataset
 acquisition and paid compute need separate authorization.
 
+
+**Executed once on 30 Nov 2026: PASS**, accepted by the owner with the memory-enforcement limitation
+recorded. See [`reports/stage_1b_cpu_probe.md`](../reports/stage_1b_cpu_probe.md). The workflow's one-shot
+guard now refuses any further run.
+
 ## Scope
 
 - **Upstream:** a separate checkout of `MECLabTUDA/OctreeNCA` pinned at
