@@ -117,7 +117,7 @@ These defaults are provisional synthetic choices, not an approval of D29.
  "ordering", "notes"}
 ```
 
-- **No floats anywhere.** Counts are integers and spacings are strings. `synthetic: true` is required: a real-data variant would need its own approved version, and real manifests stay private (D31).
+- **No floats anywhere.** Counts are integers and spacings are strings. `synthetic: true` is required in schema 1. The real-data variant is schema 2 (section 9); real manifests stay private (D31).
 - **Canonical bytes:** `json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False) + "\n"`. Lists are in `case_id` order (bytewise ASCII); strata rows are in key order.
 - **Sidecar `splits.json.sha256`:** exactly `<64 lowercase hex>  splits.json\n` (`sha256sum` format).
 
@@ -177,3 +177,7 @@ CI runs these tests on `ubuntu-24.04` and `ubuntu-24.04-arm` with Python 3.8 and
 3. **Repeated patients:** rejected. A grouped design would be a protocol amendment.
 4. **Cross-patient duplicates:** fail closed pending restricted Stage 2 reconciliation.
 5. **Allocation:** nested Hamilton allocation with seed 42 is an engineering proposal; the real split algorithm must be frozen and approved separately.
+
+## 9. Schema 2: provisional real-data manifest (S2-2, issue #29)
+
+`make_splits(audit, seed=42, policy=None, source=None)`. Without `source` the manifest is schema 1 and unchanged byte for byte. With a `source` block (`check_source`) it is `bowelnca.splits-manifest/2`: `synthetic: false`, an extra `source` key binding the split to a reconciled `bowelnca.dataset-audit/2` record by SHA-256, and notes worded for a provisional real split. The allocation, partitions, strata and all audit and partition invariants are identical. `validate_split_manifest` accepts both schemas and replays schema 2 with its `source`. `source.status` is a fixed provisional text; no input can mark a split approved. The builder that produces these inputs, and the allowed-transfer manifest, are specified in [`STAGE2_SPLIT_AND_TRANSFER.md`](STAGE2_SPLIT_AND_TRANSFER.md). Everything in section 8 still applies.

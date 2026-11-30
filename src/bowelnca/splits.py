@@ -14,6 +14,12 @@ identifiers, real manifests and real digests never belong in Git (D31).
 The stratum policy is provisional (D29) and the allocation algorithm is an
 engineering proposal; neither is approved for a real-data split.
 
+Manifest schema version 1 (``synthetic: true``) is unchanged. Version 2
+(``synthetic: false``, Stage 2 S2-2, issue #29) adds a ``source`` block that
+binds the split to a reconciled ``bowelnca.dataset-audit/2`` record; it is
+built by ``bowelnca.stage2`` and stays provisional until the stratum
+policy, allocation, canonical rule and identity evidence are approved.
+
 Contract: docs/SPLIT_TOOLING.md.
 """
 
@@ -30,6 +36,7 @@ import types
 
 SPLITS_ALGORITHM_VERSION = "bowelnca.splits/1.0.0"
 MANIFEST_SCHEMA_VERSION = "bowelnca.splits-manifest/1"
+MANIFEST_SCHEMA_VERSION_REAL = "bowelnca.splits-manifest/2"
 AUDIT_SCHEMA_VERSION = "bowelnca.split-audit/1"
 STRATUM_POLICY_VERSION = "bowelnca.stratum-policy/1-provisional"
 STRATUM_POLICY_STATUS = "provisional: D29 parameters pending confirmation"
@@ -67,6 +74,24 @@ NOTES = types.MappingProxyType({
                     "not provenance; source_fingerprint_sha256 is an unauthenticated label",
     "stratum_policy": "provisional synthetic default; not an approval of D29",
 })
+#: Version 2 notes: same meaning, worded for a real-data (provisional) split.
+NOTES_REAL = types.MappingProxyType(dict(NOTES, **{
+    "stratum_policy": "provisional; D29 parameters, allocation and canonical rule need recorded "
+                      "scientific approval before any split is frozen",
+    "source": "binds this split to a reconciled dataset audit by SHA-256; establishes internal "
+              "consistency, not provenance; real manifests stay private (D31)",
+}))
+
+#: Version 2 ``source`` block: exact keys and their rules.
+SOURCE_DATASET_AUDIT_SCHEMA = "bowelnca.dataset-audit/2"
+SOURCE_STATUS = "provisional: recorded scientific approval required before freeze (D29, D32)"
+SOURCE_CANONICAL_RULES = ("lowest_numeric_case_id", "explicit_per_group")
+SOURCE_IN_PLANE_AXES = ("RA", "RS", "AS")
+SOURCE_DATA_CLASSES = ("restricted", "synthetic")
+SOURCE_KEYS = ("dataset_audit_schema_version", "dataset_audit_tool_version", "dataset_audit_sha256",
+               "dataset_audit_data_class", "canonical_rule", "in_plane_axes",
+               "reconciliation_reference", "status")
+_TOOL_VERSION_RE = re.compile(r"bowelnca\.audit/[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\Z")
 
 _ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _SPACING_RE = re.compile(r"[0-9]{1,3}(\.[0-9]{1,6})?\Z")
@@ -502,6 +527,7 @@ class SplitResult:
     record_strata: types.MappingProxyType
     partitions: types.MappingProxyType
     strata: tuple
+    source: object = None   # None: schema 1 (synthetic); MappingProxyType: schema 2 (real)
 
     def manifest_object(self):
         records = []
@@ -528,7 +554,31 @@ class SplitResult:
                        for row in self.strata],
             "ordering": ORDERING_NOTE,
             "notes": dict(NOTES),
+        } if self.source is None else self._manifest_object_real(records)
+
+    def _manifest_object_real(self, records):
+        obj = {
+            "schema_version": MANIFEST_SCHEMA_VERSION_REAL,
+            "algorithm_version": SPLITS_ALGORITHM_VERSION,
+            "synthetic": False,
+            "seed": self.seed,
+            "dataset": {
+                "version": self.audit.dataset_version,
+                "source_fingerprint_sha256": self.audit.source_fingerprint_sha256,
+                "audit_schema_version": AUDIT_SCHEMA_VERSION,
+                "audit_verified": True,
+                "audit_digest_sha256": self.audit_digest_sha256,
+            },
+            "source": dict(self.source),
+            "stratum_policy": self.policy.as_json(),
+            "records": records,
+            "partitions": {k: list(v) for k, v in self.partitions.items()},
+            "strata": [{k: (list(v) if type(v) is tuple else v) for k, v in row.items()}
+                       for row in self.strata],
+            "ordering": ORDERING_NOTE,
+            "notes": dict(NOTES_REAL),
         }
+        return obj
 
     def manifest_bytes(self):
         data = canonical_json_bytes(self.manifest_object())
@@ -554,9 +604,45 @@ def _strata_table(strata, sources, parts, policy):
     return tuple(rows)
 
 
-def make_splits(audit, seed=PROTOCOL_SEED, policy=None):
-    """Deterministic nested partitions for a validated 102-case audit."""
+def check_source(source):
+    """Validate a schema-2 ``source`` block; return it as a read-only mapping.
+
+    Recorded statements only: the values are checked for form, never for
+    truth. ``status`` is fixed: no source block can claim approval.
+    """
+    def bad(what):
+        raise SplitError("source: %s" % what)
+
+    if type(source) not in (dict, types.MappingProxyType) or set(source) != set(SOURCE_KEYS):
+        bad("must have exactly keys %s" % sorted(SOURCE_KEYS))
+    if source["dataset_audit_schema_version"] != SOURCE_DATASET_AUDIT_SCHEMA:
+        bad("dataset audit schema must be %s" % SOURCE_DATASET_AUDIT_SCHEMA)
+    v = source["dataset_audit_tool_version"]
+    if type(v) is not str or not _TOOL_VERSION_RE.match(v):
+        bad("dataset_audit_tool_version has the wrong form")
+    if type(source["dataset_audit_sha256"]) is not str or not _HEX64_RE.match(source["dataset_audit_sha256"]):
+        bad("dataset_audit_sha256 must be 64 lowercase hex digits")
+    for key, allowed in (("dataset_audit_data_class", SOURCE_DATA_CLASSES),
+                         ("canonical_rule", SOURCE_CANONICAL_RULES),
+                         ("in_plane_axes", SOURCE_IN_PLANE_AXES)):
+        if type(source[key]) is not str or source[key] not in allowed:
+            bad("%s must be one of %s" % (key, list(allowed)))
+    _identifier(source["reconciliation_reference"], "reconciliation_reference", SplitError)
+    if source["status"] != SOURCE_STATUS:
+        bad("status must be the fixed provisional text")
+    return types.MappingProxyType({k: source[k] for k in SOURCE_KEYS})
+
+
+def make_splits(audit, seed=PROTOCOL_SEED, policy=None, source=None):
+    """Deterministic nested partitions for a validated 102-case audit.
+
+    ``source=None`` gives a schema-1 (synthetic) manifest, unchanged. A
+    ``source`` block (see ``check_source``) gives a schema-2 manifest with
+    ``synthetic: false``; the allocation itself is identical.
+    """
     _check_seed(seed)
+    if source is not None:
+        source = check_source(source)
     if type(audit) is not SplitAudit:
         raise AuditValidationError("audit must be a SplitAudit")
     if policy is None:
@@ -570,7 +656,7 @@ def make_splits(audit, seed=PROTOCOL_SEED, policy=None):
         audit=audit, policy=policy, seed=seed, audit_digest_sha256=audit_digest(audit),
         record_strata=types.MappingProxyType(dict(strata)),
         partitions=types.MappingProxyType(parts),
-        strata=_strata_table(strata, sources, parts, policy))
+        strata=_strata_table(strata, sources, parts, policy), source=source)
 
 
 # --------------------------------------------------------------------------
@@ -659,12 +745,22 @@ def _is_opt_str(v):
 
 
 def _check_schema(m):
-    _keys(m, ("schema_version", "algorithm_version", "synthetic", "seed", "dataset",
-              "stratum_policy", "records", "partitions", "strata", "ordering", "notes"),
-          "manifest")
-    _schema(m["schema_version"] == MANIFEST_SCHEMA_VERSION, "unsupported schema_version")
+    _schema(type(m) is dict, "manifest must be an object")
+    real = m.get("schema_version") == MANIFEST_SCHEMA_VERSION_REAL
+    top = ("schema_version", "algorithm_version", "synthetic", "seed", "dataset",
+           "stratum_policy", "records", "partitions", "strata", "ordering", "notes")
+    _keys(m, top + (("source",) if real else ()), "manifest")
+    _schema(m["schema_version"] in (MANIFEST_SCHEMA_VERSION, MANIFEST_SCHEMA_VERSION_REAL),
+            "unsupported schema_version")
     _schema(m["algorithm_version"] == SPLITS_ALGORITHM_VERSION, "unsupported algorithm_version")
-    _schema(m["synthetic"] is True, "synthetic must be true in schema version 1")
+    if real:
+        _schema(m["synthetic"] is False, "synthetic must be false in schema version 2")
+        try:
+            check_source(m["source"])
+        except SplitError as exc:
+            raise ManifestValidationError("schema: %s" % exc)
+    else:
+        _schema(m["synthetic"] is True, "synthetic must be true in schema version 1")
     _schema(type(m["seed"]) is int and m["seed"] == PROTOCOL_SEED, "seed must be 42")
     d = m["dataset"]
     _keys(d, ("version", "source_fingerprint_sha256", "audit_schema_version", "audit_verified",
@@ -708,7 +804,7 @@ def _check_schema(m):
         _schema(all(type(row[k]) is int for k in ("n",) + PARTITION_NAMES),
                 "stratum counts must be ints")
     _schema(m["ordering"] == ORDERING_NOTE, "ordering note changed")
-    _schema(m["notes"] == dict(NOTES), "notes changed")
+    _schema(m["notes"] == dict(NOTES_REAL if real else NOTES), "notes changed")
 
 
 def _check_partitions(m, audit, strata):
@@ -830,7 +926,7 @@ def validate_split_manifest(manifest_bytes, sidecar_bytes):
                                           % r["case_id"])
     _check_partitions(m, audit, strata)
 
-    result = make_splits(audit, seed=m["seed"], policy=policy)
+    result = make_splits(audit, seed=m["seed"], policy=policy, source=m.get("source"))
     if result.manifest_bytes() != manifest_bytes:
         raise ManifestValidationError("replay: the algorithm does not reproduce this manifest")
     return result
