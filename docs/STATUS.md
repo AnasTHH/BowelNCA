@@ -4,18 +4,18 @@ summary: Feature-augmented OctreeNCA for jejunum-ileum MRI segmentation (researc
 state: active
 health: yellow
 phase: Stage 1A (Xavier environment) plus D19 synthetic-only CPU development; Stage 1B preparation
-focus: D19 P8 run manifests (issue #19) in review; Stage 1B reproduction proposal now that the licensing record (D12/D17) is merged; D33 final HD95 rules (issue #15).
+focus: Stage 1B reproduction proposal (licensing record D12/D17 merged); Stage 1A report after the passed D22 run; D33 final HD95 rules (issue #15).
 next:
   - Prepare and review the Stage 1B reproduction proposal under D18 (licensing record D12/D17 merged)
-  - Stage 1A: review the OpenBLAS mitigation (issue #7), then one owner-approved D22 re-run (first run failed on a CPU BLAS defect; GPU correct)
-  - Review D19 P8 (issue #19, the last synthetic package) and the final D33 HD95 rules (issue #15); confirm the provisional D29 strata
+  - Stage 1A: draft and review the Stage 1A report (D22 core environment passed 2026-11-30); D23 stays separately gated (issue #7)
+  - Final D33 HD95 rules (issue #15); confirm the provisional D29 strata
 blockers:
-  - Stage 1A is blocked: the single authorized D22 run failed its CUDA smoke test and was rolled back; OpenBLAS mitigation in review (issue #7)
+  - Before any real-data access: reassess the research account's extra hardware groups (accepted for the bounded D22 test only)
   - Stage 1B also needs its reproduction proposal accepted plus separate compute and data permissions (D18)
-waiting_on: Anas (Stage 1A mitigation review and administration, P8 review)
+waiting_on: Anas (Stage 1A report review, Stage 1B proposal decisions)
 target: Stage 1B reproduction proposal, then the first valid model run
 updated: 2026-11-30
-updated_by: Claude (D22 run failed on a CPU OpenBLAS defect; mitigation PR in review; Anas to confirm)
+updated_by: Claude (D22 re-run passed with the OpenBLAS mitigation; P8 merged; Anas to confirm)
 ---
 
 ## Where we are
@@ -30,7 +30,7 @@ with green post-merge CI. D19 P7 (deterministic patient-disjoint split tooling, 
 2026-11-30; its stratum parameters (D29) and allocation are provisional, and no real split exists.
 D33 (owner-reported, 30 Nov 2026) accepts the HD95 convention and penalizes empty predictions with a
 worst-case diagonal; its implementation merged on 2026-11-30 at `5adbac8`. The remaining HD95 rules
-(issue #15) are implemented separately; HD95 stays provisional until then. P8 (issue #19, run manifests and an optional A/B pairing check; standalone runs need no pair) is in review and closes the synthetic tranche.
+(issue #15) are implemented separately; HD95 stays provisional until then. P8 (issue #19, run manifests and an optional A/B pairing check; standalone runs need no pair) merged on 2026-11-30 and closes the synthetic tranche.
 The upstream OctreeNCA repository added an MIT license at commit `0131eeb`, whose only change on top
 of the Stage 0 commit is that file. The record resolving D12 and satisfying D17 ahead of the 16 Dec
 deadline (`reports/license_review.md`) is merged; upstream stays a separate pinned checkout.
@@ -44,7 +44,7 @@ audit and split. D32 does not authorize Stage 2. Stage 2 entry conditions are no
 | Stage | State | Gate |
 | --- | --- | --- |
 | 0 Jetson inventory and toolchain proposal | done | Approved 2026-11-26 |
-| 1A Xavier environment | blocked: D21 and W2 done 2026-11-30; first D22 run failed (CPU OpenBLAS defect), mitigation in review | Review before 1B |
+| 1A Xavier environment | in progress: D21, W2 and D22 core environment done 2026-11-30 (OpenBLAS kernel override); report pending, D23 gated | Review before 1B |
 | 1B Upstream reproduction | planned | License record (D12/D17) merged; reproduction proposal, D18 environment, compute and data permissions |
 | 2 Data audit and patient-disjoint split | planned | Owner audit and split, approved by the scientific lead (D32) |
 | 3 GPU benchmark pilot | planned | Requires 1B and 2 |
