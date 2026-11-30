@@ -117,6 +117,7 @@ where `M` is the affine's 3×3 linear part. Properties:
 - both directed d95 values;
 - the case's worst-case diagonal;
 - voxel counts and empty flags;
+- `reference_digest` (SHA-256 of the reference mask's shape and packed bits) and `grid_digest` (SHA-256 of the shape and the exact float64 affine). These bind the case to its ground truth and geometry in memory. For real data they identify restricted ground truth, so they are never published, logged or committed (D31);
 - the evaluator's `metrics_version` and `hd95_convention_digest`.
 
 A `CaseResult` validates itself on construction, and `summarize` checks every entry again. It rejects any of the following:
@@ -125,7 +126,8 @@ A `CaseResult` validates itself on construction, and `summarize` checks every en
 - a value where none belongs, or a missing value;
 - an assigned value other than the diagonal;
 - a non-finite or negative HD95, or one above the diagonal;
-- a Dice value that breaks D26;
+- a Dice value that differs from the one recomputed from the voxel counts with the D26 formula;
+- a digest that is not a lowercase SHA-256 hex string;
 - another evaluator version or convention digest.
 
 A legacy result is never relabelled as v2.
@@ -150,7 +152,7 @@ A legacy result is never relabelled as v2.
 
 Nothing is dropped silently. An invalid case raises, so there is no partial aggregate. Duplicate case identifiers and empty input are also rejected. Dice summary statistics, confidence intervals and the bootstrap are outside P4.
 
-**One evaluator (D33).** `evaluate_case` and `summarize` are the only source of reported Dice and HD95 for every arm and for nnU-Net, after `bowelnca.inverse` (D28; nnU-Net export behaviour is verified separately, not assumed). Numbers from a framework's own evaluator are never reported. `assert_same_cohort(*summaries)` raises unless the summaries cover identical case identifiers with the same evaluator version and convention digest, so arms are compared on one cohort.
+**One evaluator (D33).** `evaluate_case` and `summarize` are the only source of reported Dice and HD95 for every arm and for nnU-Net, after `bowelnca.inverse` (D28; nnU-Net export behaviour is verified separately, not assumed). Numbers from a framework's own evaluator are never reported. `assert_same_cohort(*summaries)` re-validates every entry and raises unless all summaries come from this evaluator version and convention, cover identical case identifiers without duplicates, and hold, for each identifier, the same reference mask, the same grid and the same reference counts. Arms are therefore compared on one cohort with identical ground truth; only the predictions may differ.
 
 ## 5. Verification
 

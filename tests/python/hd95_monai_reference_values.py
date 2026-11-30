@@ -310,12 +310,23 @@ REFERENCE = {
  "environment": {
   "implementation": "CPython",
   "machine": "x86_64",
-  "monai": "1.6.1",
-  "numpy": "1.24.4",
+  "packages": {
+   "filelock": "4.2.6",
+   "fsspec": "2026.9.0",
+   "jinja2": "3.1.6",
+   "markupsafe": "3.0.4",
+   "monai": "1.6.1",
+   "mpmath": "1.3.0",
+   "networkx": "3.6.1",
+   "numpy": "1.24.4",
+   "scipy": "1.15.3",
+   "setuptools": "84.2.1",
+   "sympy": "1.14.0",
+   "torch": "2.14.1+cpu",
+   "typing-extensions": "4.16.0"
+  },
   "python": "3.11.18",
-  "scipy": "1.15.3",
-  "system": "Linux",
-  "torch": "2.14.1+cpu"
+  "system": "Linux"
  },
  "generator": "tests/reference/monai_hd95_reference.py",
  "monai_call": {
@@ -336,4 +347,4 @@ REFERENCE = {
  }
 }
 
-VALUES_DIGEST = 'e3073e675819e2987e30bf1275abefe29d7a204fdf9ce4cab7dba7ede5002675'
+VALUES_DIGEST = 'a7be4a4de6e804b32cb30d7f292c33ec0d3d0176bd6d817ed58deac49dd73eba'

@@ -164,14 +164,38 @@ def dice(prediction, reference, grid):
     grid = _grid(grid)
     p = _mask(prediction, grid, "prediction")
     r = _mask(reference, grid, "reference")
-    n_p = int(np.count_nonzero(p))
-    n_r = int(np.count_nonzero(r))
+    return _dice_from_counts(int(np.count_nonzero(p)), int(np.count_nonzero(r)), int(np.count_nonzero(p & r)))
+
+
+def _dice_from_counts(n_p, n_r, n_i):
+    """D26 Dice from voxel counts: both empty -> 1.0, exactly one empty -> 0.0."""
     if n_p == 0 and n_r == 0:
         return 1.0
     if n_p == 0 or n_r == 0:
         return 0.0
-    n_i = int(np.count_nonzero(p & r))
     return (2.0 * n_i) / float(n_p + n_r)
+
+
+def reference_digest(reference):
+    """SHA-256 binding a boolean reference mask (shape and packed C-order bits).
+
+    In-memory identity for pairing cases across arms. For real data it
+    identifies restricted ground truth: never publish it, log it or commit
+    it (D31).
+    """
+    if type(reference) is not np.ndarray or reference.dtype != np.bool_ or reference.ndim != 3:
+        raise MetricInputError("reference_digest expects a 3D boolean numpy.ndarray")
+    h = hashlib.sha256(_canonical_json([int(n) for n in reference.shape]).encode("ascii"))
+    h.update(np.packbits(np.ascontiguousarray(reference), axis=None).tobytes())
+    return h.hexdigest()
+
+
+def grid_digest(grid):
+    """SHA-256 binding a grid: shape and the exact little-endian float64 affine bytes."""
+    grid = _grid(grid)
+    h = hashlib.sha256(_canonical_json([int(n) for n in grid.shape]).encode("ascii"))
+    h.update(np.ascontiguousarray(grid.affine, dtype="<f8").tobytes())
+    return h.hexdigest()
 
 
 def boundary_mask(mask):
@@ -360,10 +384,12 @@ def _validate_case(c):
         bad("empty flags disagree with the voxel counts")
     if not _is_real(c.dice) or not 0.0 <= c.dice <= 1.0:
         bad("Dice must be finite and in [0, 1]")
-    if c.prediction_empty and c.reference_empty and c.dice != 1.0:
-        bad("Dice must be 1 when both masks are empty (D26)")
-    if c.prediction_empty != c.reference_empty and c.dice != 0.0:
-        bad("Dice must be 0 when exactly one mask is empty (D26)")
+    if c.dice != _dice_from_counts(c.n_prediction, c.n_reference, c.n_intersection):
+        bad("Dice does not match the voxel counts (D26)")
+    for name in ("reference_digest", "grid_digest"):
+        v = getattr(c, name)
+        if not isinstance(v, str) or len(v) != 64 or any(ch not in "0123456789abcdef" for ch in v):
+            bad("%s must be a lowercase SHA-256 hex digest" % name)
     if not _is_real(c.hd95_worst_case_diagonal) or c.hd95_worst_case_diagonal <= 0.0:
         bad("worst-case diagonal must be finite and positive")
     if c.hd95_status not in HD95_STATUSES:
@@ -397,8 +423,9 @@ class CaseResult:
     """Per-case metrics on the original grid, tagged with the evaluator that made them.
 
     Construction validates internal consistency (status, value, empty flags,
-    counts, evaluator version and convention digest) and raises
-    ``MetricInputError`` otherwise; ``summarize`` checks again.
+    counts, Dice recomputed from the counts, digest formats, evaluator
+    version and convention digest) and raises ``MetricInputError``
+    otherwise; ``summarize`` and ``assert_same_cohort`` check again.
     """
 
     case_id: str
@@ -413,6 +440,8 @@ class CaseResult:
     n_intersection: int
     prediction_empty: bool
     reference_empty: bool
+    reference_digest: str  # binds the reference mask; never publish for real data (D31)
+    grid_digest: str
     metrics_version: str = METRICS_VERSION
     hd95_convention_digest: str = HD95_CONVENTION_DIGEST
 
@@ -453,6 +482,8 @@ def evaluate_case(case_id, prediction, reference, grid, reference_grid=None,
         n_intersection=int(np.count_nonzero(p & r)),
         prediction_empty=n_p == 0,
         reference_empty=n_r == 0,
+        reference_digest=reference_digest(r),
+        grid_digest=grid_digest(grid),
     )
 
 
@@ -571,20 +602,39 @@ def summarize(results):
 
 
 def assert_same_cohort(*summaries):
-    """Raise unless all summaries cover the same case identifiers with the same evaluator.
+    """Raise unless all summaries score the same cases against the same references.
 
-    Arms (and nnU-Net) are compared only on an identical evaluation cohort
-    scored by an identical evaluator version and HD95 convention.
+    Arms (and nnU-Net) are compared only when every summary was produced by
+    the same evaluator version and HD95 convention, covers the same case
+    identifiers, and, for each identifier, holds the same reference mask
+    (``reference_digest``), the same original grid (``grid_digest``) and the
+    same reference counts. Every entry is re-validated first. The digests
+    are in-memory bindings; for real data they must never be published (D31).
     """
     if len(summaries) < 2 or not all(isinstance(s, EvaluationSummary) for s in summaries):
         raise MetricInputError("assert_same_cohort needs two or more EvaluationSummary objects")
-    first = summaries[0]
-    ids = sorted(c.case_id for c in first.cases)
+
+    def binding(s):
+        if (s.metrics_version, s.hd95_convention_digest) != (METRICS_VERSION, HD95_CONVENTION_DIGEST):
+            raise MetricInputError("summary comes from a different evaluator or HD95 convention")
+        out = {}
+        for c in s.cases:
+            if not isinstance(c, CaseResult):
+                raise MetricInputError("summary holds a non-CaseResult entry")
+            _validate_case(c)
+            if c.case_id in out:
+                raise MetricInputError("duplicate case_id %r" % c.case_id)
+            out[c.case_id] = (c.reference_digest, c.grid_digest, c.n_reference, c.reference_empty)
+        return out
+
+    first = binding(summaries[0])
     for s in summaries[1:]:
-        if (s.metrics_version, s.hd95_convention_digest) != (first.metrics_version, first.hd95_convention_digest):
-            raise MetricInputError("summaries come from different evaluators or HD95 conventions")
-        if sorted(c.case_id for c in s.cases) != ids:
+        other = binding(s)
+        if sorted(other) != sorted(first):
             raise MetricInputError("summaries do not cover the same cases")
+        for case_id, ref in first.items():
+            if other[case_id] != ref:
+                raise MetricInputError("case %r has a different reference or grid between summaries" % case_id)
 
 
 __all__ = [
@@ -593,5 +643,5 @@ __all__ = [
     "HD95_CONVENTION_DIGEST", "HD95_CONVENTION_STATUS", "HD95_DENOMINATOR_STATUSES", "HD95_EMPTY_REFERENCE",
     "HD95_STATUSES", "HD95_UNRESOLVED_STATUSES", "METRICS_VERSION", "MetricComputationError", "MetricError",
     "MetricInputError", "assert_same_cohort", "boundary_mask", "dice", "directed_distances", "evaluate_case",
-    "hd95", "hd95_statistics", "summarize", "worst_case_diagonal",
+    "grid_digest", "hd95", "hd95_statistics", "reference_digest", "summarize", "worst_case_diagonal",
 ]

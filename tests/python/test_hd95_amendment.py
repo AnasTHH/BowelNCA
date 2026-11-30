@@ -190,6 +190,13 @@ def test_d95_percentile_counts_each_boundary_voxel_once():
 VALID = met.evaluate_case("syn-valid", A, B, ANISO)
 EMPTY_P = met.evaluate_case("syn-empty-p", Z, B, ANISO)
 EMPTY_R = met.evaluate_case("syn-empty-r", A, Z, ANISO)
+OVERLAP = met.evaluate_case("syn-overlap", mask(ANISO.shape, [(1, 1, 1), (1, 1, 2)]), B, ANISO)
+IDENTICAL = met.evaluate_case("syn-identical", A, A, ANISO)
+
+
+def test_dice_is_recomputed_from_counts():
+    assert (VALID.dice, OVERLAP.dice, IDENTICAL.dice) == (0.0, 2.0 / 3.0, 1.0)
+    assert dataclasses.replace(OVERLAP) == OVERLAP  # a consistent result still constructs
 
 
 @pytest.mark.parametrize("base, changes", [
@@ -208,6 +215,13 @@ EMPTY_R = met.evaluate_case("syn-empty-r", A, Z, ANISO)
     (VALID, {"n_intersection": 5}),
     (VALID, {"dice": 1.5}),
     (VALID, {"dice": float("nan")}),
+    (VALID, {"dice": 0.123}),                       # disjoint non-empty masks: counts imply 0
+    (OVERLAP, {"dice": 0.123}),                     # partial overlap: counts imply 2/3
+    (OVERLAP, {"dice": 1.0}),
+    (OVERLAP, {"n_intersection": 0}),               # Dice no longer matches the counts
+    (IDENTICAL, {"dice": 0.999}),                   # identical masks: counts imply 1
+    (VALID, {"reference_digest": "x" * 64}),
+    (VALID, {"grid_digest": None}),
     (VALID, {"hd95_worst_case_diagonal": 0.0}),
     (VALID, {"metrics_version": "bowelnca.metrics/1.0.0"}),
     (VALID, {"hd95_convention_digest": "0" * 64}),
@@ -339,13 +353,58 @@ def test_convention_is_read_only_and_records_pending_items():
     assert all(v.startswith(("approved", "pending")) for v in approval.values())
 
 
-def test_same_cohort_check():
-    s1 = met.summarize([_rod_case("syn-a", 1), _rod_case("syn-b", 2)])
-    s2 = met.summarize([_rod_case("syn-b", 3), _rod_case("syn-a", 0)])
+def _arm_cases(prediction_slices):
+    """One arm: fixed references and grid per case; only the predictions vary between arms."""
+    out = []
+    for case_id, ref_slice, pred_slice in zip(("syn-a", "syn-b"), (1, 3), prediction_slices):
+        out.append(met.evaluate_case(case_id, mask(ANISO.shape, [(2, 2, pred_slice)]),
+                                     mask(ANISO.shape, [(2, 2, ref_slice)]), ANISO))
+    return out
+
+
+def test_same_cohort_accepts_different_predictions_on_identical_references():
+    s1 = met.summarize(_arm_cases((0, 0)))
+    s2 = met.summarize(list(reversed(_arm_cases((1, 2)))))
     met.assert_same_cohort(s1, s2)
+    by_id = {c.case_id: c for c in s2.cases}
+    for c in s1.cases:
+        assert (c.reference_digest, c.grid_digest) == (by_id[c.case_id].reference_digest, by_id[c.case_id].grid_digest)
+        assert c.hd95 != by_id[c.case_id].hd95  # the predictions really differ
+
+
+def test_same_cohort_rejects_mismatches():
+    s1 = met.summarize(_arm_cases((0, 0)))
+    other_ref = met.summarize([_arm_cases((0, 0))[0],
+                               met.evaluate_case("syn-b", mask(ANISO.shape, [(2, 2, 0)]),
+                                                 mask(ANISO.shape, [(2, 2, 2)]), ANISO)])
+    moved = inv.Grid(ANISO.shape, diag_affine((1.25, 1.25, 4.8), (3.0, -2.0, 7.5)))
+    other_grid = met.summarize([_arm_cases((0, 0))[0],
+                                met.evaluate_case("syn-b", mask(ANISO.shape, [(2, 2, 0)]),
+                                                  mask(ANISO.shape, [(2, 2, 3)]), moved)])
+    for bad in (met.summarize(_arm_cases((0, 0))[:1]),               # different case set
+                other_ref,                                            # same ID, different reference
+                other_grid,                                           # same ID and mask, different geometry
+                dataclasses.replace(s1, hd95_convention_digest="0" * 64),
+                dataclasses.replace(s1, metrics_version="bowelnca.metrics/1.0.0")):
+        with pytest.raises(met.MetricInputError):
+            met.assert_same_cohort(s1, bad)
+    duplicated = dataclasses.replace(s1, cases=s1.cases + s1.cases[:1])
     with pytest.raises(met.MetricInputError):
-        met.assert_same_cohort(s1, met.summarize([_rod_case("syn-a", 1)]))
+        met.assert_same_cohort(s1, duplicated)
+    tampered = dataclasses.replace(s1)
+    object.__setattr__(tampered, "cases", (dataclasses.replace(s1.cases[0]),) + s1.cases[1:])
+    object.__setattr__(tampered.cases[0], "n_reference", 2)
     with pytest.raises(met.MetricInputError):
-        met.assert_same_cohort(s1, dataclasses.replace(s2, hd95_convention_digest="0" * 64))
+        met.assert_same_cohort(s1, tampered)
     with pytest.raises(met.MetricInputError):
         met.assert_same_cohort(s1)
+
+
+def test_digests_bind_reference_content_and_exact_geometry():
+    r = mask(ANISO.shape, [(1, 1, 1)])
+    assert met.reference_digest(r) == met.reference_digest(r.copy())
+    assert met.reference_digest(r) != met.reference_digest(mask(ANISO.shape, [(1, 1, 2)]))
+    assert met.grid_digest(ANISO) == met.grid_digest(inv.Grid(ANISO.shape, ANISO.affine.copy()))
+    assert met.grid_digest(ANISO) != met.grid_digest(inv.Grid((6, 5, 5), ANISO.affine))
+    with pytest.raises(met.MetricInputError):
+        met.reference_digest(r.astype(np.uint8))

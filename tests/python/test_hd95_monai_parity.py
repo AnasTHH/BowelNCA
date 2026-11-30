@@ -12,6 +12,7 @@ own policy (D33), so no recipe has an empty mask.
 
 import ast
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -52,21 +53,35 @@ def test_monai_call_is_the_declared_one():
             call["reduction"]) == (True, "euclidean", 95, False, "none")
 
 
-def _lock_pins():
-    pins = {}
-    with open(os.path.join(ROOT, "env", "reference", "requirements-hd95-reference.in"), encoding="ascii") as f:
-        for line in f:
-            m = re.match(r"^(monai|scipy|numpy)==(\S+)", line) or re.match(r"^(torch) @ \S*/torch-([^-]+)-", line)
-            if m:
-                pins[m.group(1)] = m.group(2).replace("%2B", "+")
-    return pins
+def _generator():
+    spec = importlib.util.spec_from_file_location(
+        "monai_hd95_reference", os.path.join(ROOT, "tests", "reference", "monai_hd95_reference.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)  # standard library and the recipes only; MONAI is imported lazily
+    return mod
 
 
-def test_generator_environment_matches_the_pinned_reference_environment():
+def test_frozen_environment_is_the_full_locked_closure():
+    """The frozen record names the approved interpreter and exactly the packages of the committed lock."""
+    gen = _generator()
     env = REF["environment"]
+    pins = gen.lock_pins()
+    assert len(pins) == 13
+    assert env["packages"] == pins
+    assert {k: pins[k] for k in ("monai", "torch", "scipy", "numpy")} == {
+        "monai": "1.6.1", "torch": "2.14.1+cpu", "scipy": "1.15.3", "numpy": "1.24.4"}
+    gen.check_environment(env, pins)  # the recorded environment passes the generator's own gate
     assert env["python"].startswith("3.11.") and env["implementation"] == "CPython"
     assert (env["system"], env["machine"]) == ("Linux", "x86_64")
-    assert {k: env[k] for k in ("monai", "torch", "scipy", "numpy")} == _lock_pins()
+
+
+def test_lock_top_level_pins_match_the_input_file():
+    pins = _generator().lock_pins()
+    with open(os.path.join(ROOT, "env", "reference", "requirements-hd95-reference.in"), encoding="ascii") as f:
+        text = f.read()
+    for name in ("monai", "scipy", "numpy"):
+        assert re.search(r"^%s==%s$" % (name, re.escape(pins[name])), text, re.M)
+    assert "torch-%s-cp311-cp311-manylinux_2_28_x86_64.whl" % pins["torch"].replace("+", "%2B") in text
 
 
 @pytest.mark.parametrize("recipe", rec.RECIPES, ids=lambda r: r["name"])

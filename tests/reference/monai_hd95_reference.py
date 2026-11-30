@@ -1,31 +1,43 @@
 """Generate the frozen MONAI HD95 reference values (D33, issue #15).
 
 Run manually, only inside the isolated reference environment pinned by
-``env/reference/requirements-hd95-reference.lock`` (Python 3.11, Linux
-x86_64). Never run in CI and never imported by the test suite. This script
-does not import ``bowelnca``: masks come from the frozen recipes in
-``tests/python/hd95_reference_recipes.py`` and every value comes from MONAI.
+``env/reference/requirements-hd95-reference.lock`` (CPython 3.11, Linux
+x86_64). Never run in CI. This script does not import ``bowelnca``: masks
+come from the frozen recipes in ``tests/python/hd95_reference_recipes.py``
+and every value comes from MONAI.
 
 It uses only tensors generated in memory: no file loading, no model or
 bundle download, no checkpoint or pickle deserialization, no network and no
 restricted data.
 
+Fail-closed rules:
+
+* Before generating, writing or checking, the running interpreter and the
+  complete installed distribution set must match the approved environment:
+  CPython 3.11, Linux x86_64, and exactly the packages and versions of the
+  committed lock (plus ``pip`` itself). Otherwise nothing is generated or
+  written.
+* ``--check`` regenerates every value and requires **exact** equality with
+  the committed file: same digest, metadata, environment record (including
+  the Python patch version), case count, order and names, mask digests,
+  compatibility flags, spacings (to a 1e-12 relative rounding allowance for
+  libm differences) and every MONAI scalar bit for bit.
+
 Usage, from the repository root::
 
-    python -I tests/reference/monai_hd95_reference.py --write tests/python/hd95_monai_reference_values.py
     python -I tests/reference/monai_hd95_reference.py --check tests/python/hd95_monai_reference_values.py
-
-``--check`` regenerates the values and compares them with the committed file
-within the predeclared tolerance; it prints a sanitized run record.
+    python -I tests/reference/monai_hd95_reference.py --write tests/python/hd95_monai_reference_values.py
 """
 
 import argparse
 import hashlib
+import importlib.metadata
 import importlib.util
 import json
 import math
 import os
 import platform
+import re
 import sys
 import warnings
 
@@ -41,6 +53,77 @@ def _load(name, path):
 
 
 R = _load("hd95_reference_recipes", RECIPES_PATH)
+
+LOCK_PATH = os.path.join(HERE, os.pardir, os.pardir, "env", "reference", "requirements-hd95-reference.lock")
+
+#: The approved interpreter and platform (owner approval, issue #15).
+APPROVED_PYTHON_MINOR = "3.11"
+APPROVED_IMPLEMENTATION = "CPython"
+APPROVED_SYSTEM = "Linux"
+APPROVED_MACHINE = "x86_64"
+#: Installer tooling allowed besides the locked closure.
+INSTALLER_ONLY = frozenset({"pip"})
+SPACING_RTOL = 1e-12
+
+
+class ReferenceCheckError(Exception):
+    """The environment or the reference values do not match the approved record."""
+
+
+def normalize(name):
+    """PEP 503 normalized distribution name."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def lock_pins(path=LOCK_PATH):
+    """{normalized name: version} for every package in the hash-pinned lock."""
+    pins = {}
+    with open(path, encoding="ascii") as f:
+        for line in f:
+            m = re.match(r"^([A-Za-z0-9._-]+)==([^\s;\\]+)", line)
+            if not m:
+                m = re.match(r"^(torch) @ \S*/torch-([^-]+)-", line)
+                if m:
+                    pins["torch"] = m.group(2).replace("%2B", "+")
+                continue
+            pins[normalize(m.group(1))] = m.group(2)
+    if not pins:
+        raise ReferenceCheckError("no pins found in the reference lock")
+    return pins
+
+
+def environment_info():
+    """Sanitized record of the running interpreter and every installed distribution."""
+    packages = {}
+    for dist in importlib.metadata.distributions():
+        name = normalize(dist.metadata["Name"])
+        if name in packages and packages[name] != dist.version:
+            raise ReferenceCheckError("distribution %s is installed twice" % name)
+        packages[name] = dist.version
+    return {
+        "python": platform.python_version(),
+        "implementation": platform.python_implementation(),
+        "system": platform.system(),
+        "machine": platform.machine(),
+        "packages": {k: packages[k] for k in sorted(packages) if k not in INSTALLER_ONLY},
+    }
+
+
+def check_environment(info, pins):
+    """Raise ``ReferenceCheckError`` unless ``info`` is the approved environment for ``pins``."""
+    if info["implementation"] != APPROVED_IMPLEMENTATION:
+        raise ReferenceCheckError("interpreter is %s, not CPython" % info["implementation"])
+    if info["python"].rsplit(".", 1)[0] != APPROVED_PYTHON_MINOR:
+        raise ReferenceCheckError("Python %s is not %s.x" % (info["python"], APPROVED_PYTHON_MINOR))
+    if (info["system"], info["machine"]) != (APPROVED_SYSTEM, APPROVED_MACHINE):
+        raise ReferenceCheckError("platform %s %s is not Linux x86_64" % (info["system"], info["machine"]))
+    installed = info["packages"]
+    missing = sorted(set(pins) - set(installed))
+    extra = sorted(set(installed) - set(pins))
+    wrong = sorted(k for k in set(pins) & set(installed) if installed[k] != pins[k])
+    if missing or extra or wrong:
+        raise ReferenceCheckError("installed packages differ from the lock (missing %s, extra %s, wrong version %s)"
+                                  % (missing, extra, wrong))
 
 #: The exact MONAI call (documented in docs/HD95_MONAI_REFERENCE.md).
 MONAI_CALL = {
@@ -64,9 +147,7 @@ def values_digest(reference):
 
 
 def generate():
-    import monai
     import numpy as np
-    import scipy
     import torch
     from monai.metrics import HausdorffDistanceMetric
 
@@ -100,16 +181,7 @@ def generate():
         "recipe_digest": R.RECIPE_DIGEST,
         "tolerance": {"atol_mm": R.ATOL_MM, "rtol": R.RTOL},
         "monai_call": MONAI_CALL,
-        "environment": {
-            "python": platform.python_version(),
-            "implementation": platform.python_implementation(),
-            "system": platform.system(),
-            "machine": platform.machine(),
-            "monai": monai.__version__,
-            "torch": torch.__version__,
-            "scipy": scipy.__version__,
-            "numpy": np.__version__,
-        },
+        "environment": environment_info(),
         "cases": cases,
     }
 
@@ -133,26 +205,75 @@ def write(path, reference):
         f.write(HEADER + body + "\n\nVALUES_DIGEST = %r\n" % values_digest(reference))
 
 
+def compare_references(frozen_reference, frozen_digest, regenerated):
+    """Raise ``ReferenceCheckError`` unless the committed record equals the regenerated one.
+
+    Dependency-free, so the normal test suite exercises it without MONAI.
+    Returns the number of cases compared.
+    """
+    def fail(msg):
+        raise ReferenceCheckError(msg)
+
+    try:
+        digest = values_digest(frozen_reference)
+    except (TypeError, ValueError):  # non-finite or non-JSON content
+        fail("committed values are not canonical JSON")
+    if digest != frozen_digest:
+        fail("committed values do not match their digest")
+    if set(frozen_reference) != set(regenerated):
+        fail("top-level fields differ")
+    expected_meta = {
+        "generator": "tests/reference/monai_hd95_reference.py",
+        "recipe_version": R.RECIPE_VERSION,
+        "recipe_digest": R.RECIPE_DIGEST,
+        "tolerance": {"atol_mm": R.ATOL_MM, "rtol": R.RTOL},
+        "monai_call": MONAI_CALL,
+    }
+    for key, value in expected_meta.items():
+        if frozen_reference.get(key) != value or regenerated.get(key) != value:
+            fail("metadata %r differs from the declared value" % key)
+    if frozen_reference["environment"] != regenerated["environment"]:
+        fail("environment record differs (interpreter or installed packages)")
+    a, b = frozen_reference["cases"], regenerated["cases"]
+    names = [r["name"] for r in R.RECIPES]
+    if len(a) != len(names) or len(b) != len(names):
+        fail("case count differs from the %d recipes" % len(names))
+    for side in (a, b):
+        if [c["name"] for c in side] != names or len({c["name"] for c in side}) != len(side):
+            fail("case names, order or uniqueness differ from the recipes")
+    for recipe, ca, cb in zip(R.RECIPES, a, b):
+        if set(ca) != set(cb) or set(ca) != {"name", "mask_digest", "monai_spacing", "monai_compatible",
+                                              "monai_hd95"}:
+            fail("case fields differ at %s" % recipe["name"])
+        digest = R.mask_digest(recipe)
+        if not ca["mask_digest"] == cb["mask_digest"] == digest:
+            fail("mask digest differs at %s" % recipe["name"])
+        if not ca["monai_compatible"] is cb["monai_compatible"] is R.monai_compatible(recipe):
+            fail("compatibility flag differs at %s" % recipe["name"])
+        spacing = R.monai_spacing(recipe)
+        for side in (ca, cb):
+            if len(side["monai_spacing"]) != 3 or any(
+                    abs(x - y) > SPACING_RTOL * abs(y) for x, y in zip(side["monai_spacing"], spacing)):
+                fail("spacing differs at %s" % recipe["name"])
+        for side in (ca, cb):
+            v = side["monai_hd95"]
+            if isinstance(v, bool) or not isinstance(v, float) or not math.isfinite(v) or v < 0.0:
+                fail("MONAI value at %s is not a finite non-negative float" % recipe["name"])
+        if ca["monai_hd95"] != cb["monai_hd95"]:
+            fail("MONAI value differs at %s: committed %r, regenerated %r"
+                 % (recipe["name"], ca["monai_hd95"], cb["monai_hd95"]))
+    return len(a)
+
+
 def check(path, reference):
     frozen = _load("hd95_monai_reference_values", path)
-    if values_digest(frozen.REFERENCE) != frozen.VALUES_DIGEST:
-        raise SystemExit("committed values do not match their digest")
-    if frozen.REFERENCE["recipe_digest"] != reference["recipe_digest"]:
-        raise SystemExit("recipe digest changed")
-    worst = 0.0
-    print("| case | compatible | committed (mm) | regenerated (mm) | abs diff |")
-    print("|---|---|---|---|---|")
-    for a, b in zip(frozen.REFERENCE["cases"], reference["cases"]):
-        if a["name"] != b["name"] or a["mask_digest"] != b["mask_digest"]:
-            raise SystemExit("case list or masks changed at %s" % a["name"])
-        d = abs(a["monai_hd95"] - b["monai_hd95"])
-        worst = max(worst, d)
-        print("| %s | %s | %.9f | %.9f | %.3g |" % (a["name"], a["monai_compatible"], a["monai_hd95"],
-                                                  b["monai_hd95"], d))
+    n = compare_references(frozen.REFERENCE, frozen.VALUES_DIGEST, reference)
+    print("| case | compatible | MONAI HD95 (mm) |")
+    print("|---|---|---|")
+    for c in reference["cases"]:
+        print("| %s | %s | %.9f |" % (c["name"], c["monai_compatible"], c["monai_hd95"]))
     print("\nenvironment:", _canonical(reference["environment"]))
-    print("largest difference between committed and regenerated MONAI values: %.3g mm" % worst)
-    if worst > 0.0:
-        raise SystemExit("regenerated MONAI values differ from the committed ones")
+    print("PASS: %d cases regenerated bit for bit; metadata, environment and masks match" % n)
 
 
 def main(argv=None):
@@ -161,12 +282,19 @@ def main(argv=None):
     g.add_argument("--write", metavar="PATH")
     g.add_argument("--check", metavar="PATH")
     args = ap.parse_args(argv)
+    try:
+        check_environment(environment_info(), lock_pins())
+    except ReferenceCheckError as exc:
+        raise SystemExit("refusing to run outside the approved reference environment: %s" % exc)
     reference = generate()
     if args.write:
         write(args.write, reference)
         print("wrote %d cases, values digest %s" % (len(reference["cases"]), values_digest(reference)))
     else:
-        check(args.check, reference)
+        try:
+            check(args.check, reference)
+        except ReferenceCheckError as exc:
+            raise SystemExit("FAIL: %s" % exc)
     return 0
 
 

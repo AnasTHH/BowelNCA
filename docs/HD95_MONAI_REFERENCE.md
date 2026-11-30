@@ -7,9 +7,10 @@ D33 requires the HD95 implementation in `bowelnca.metrics` to be checked against
 | Part | File | Role |
 |---|---|---|
 | Recipes | `tests/python/hd95_reference_recipes.py` | Frozen parameters (grid shape, spacing, orientation, origin, and the boxes, ellipsoids and voxels whose union is each mask). NumPy only, no `bowelnca` import. `RECIPE_DIGEST` freezes the parameters and each case's `mask_digest` freezes the rasterized masks |
-| Generator | `tests/reference/monai_hd95_reference.py` | Run by hand in the isolated environment. Computes every value with MONAI. Imports neither `bowelnca` nor any production HD95 code. Outside pytest's `testpaths` |
-| Frozen values | `tests/python/hd95_monai_reference_values.py` | Generated. MONAI scalars, the recipe digest, the tolerance, the exact MONAI call, sanitized environment versions, and a `VALUES_DIGEST` over all of it |
-| Parity test | `tests/python/test_hd95_monai_parity.py` | Runs in the normal CPU suite on all four CI platforms. Regenerates the masks, checks their digests, and compares `bowelnca.metrics.hd95` with the frozen MONAI values |
+| Generator | `tests/reference/monai_hd95_reference.py` | Run by hand in the isolated environment. Computes every value with MONAI. Imports neither `bowelnca` nor any production HD95 code. Outside pytest's `testpaths`. Fails closed (section 3) |
+| Frozen values | `tests/python/hd95_monai_reference_values.py` | Generated. MONAI scalars, the recipe digest, the tolerance, the exact MONAI call, the sanitized environment (exact Python version, platform and every installed distribution), and a `VALUES_DIGEST` over all of it |
+| Parity test | `tests/python/test_hd95_monai_parity.py` | Runs in the normal CPU suite on all four CI platforms. Regenerates the masks, checks their digests, binds the frozen environment to the committed lock, and compares `bowelnca.metrics.hd95` with the frozen MONAI values |
+| Generator regressions | `tests/python/test_hd95_reference_generator.py` | Dependency-free tests of the generator's fail-closed checks: truncated, extra, reordered or tampered cases, metadata and spacing mismatches, wrong interpreter, platform or package closure |
 | Environment | `env/reference/requirements-hd95-reference.in` and `.lock` | Isolated, hash-pinned reference environment. Not a runtime, dev or CI dependency |
 
 **CI verifies parity with the frozen fixture. It does not run MONAI.** Live MONAI execution happens only when someone regenerates or re-checks the values by hand (section 3).
@@ -43,7 +44,7 @@ On grids with orthogonal columns this is the same convention as D33.
 
 ## 3. Reproducing the values
 
-The supported combination is CPython 3.11 on Linux x86_64 only, with no GPU.
+The supported combination is CPython 3.11 on Linux x86_64 only, with no GPU. Create the environment with the standard `venv` module, which installs only `pip` besides the lock. Tools that add other packages (for example `wheel`) produce an environment the generator refuses.
 
 ```bash
 python3.11 -m venv /tmp/hd95-ref            # outside the checkout
@@ -58,6 +59,19 @@ python3.11 -m venv /tmp/hd95-ref            # outside the checkout
     --write tests/python/hd95_monai_reference_values.py
 ```
 
+**Fail-closed rules.** Before anything is generated, written or checked, the generator compares the running environment with the approved one. It must be CPython 3.11 on Linux x86_64, and the installed distributions (PEP 503 normalized names, `pip` excepted) must be exactly the 13 packages and versions of the committed lock. Anything else stops the run, so a value is never written from an unapproved environment.
+
+`--check` then requires **exact** equality with the committed file:
+- the values digest;
+- every metadata field, compared against the declared constants (recipe version and digest, tolerance, MONAI call);
+- the environment record, including the Python patch version;
+- the case count, order and unique names against the recipes;
+- each case's fields, mask digest and compatibility flag;
+- each spacing, within a 1e-12 relative allowance for the one-ulp libm differences between platforms;
+- every MONAI scalar, bit for bit, as a finite non-negative float.
+
+A truncated or extended record is rejected even if its digest was recomputed to match. The historical cross-pin comparison described under "Pin provenance and review" was exploratory and is not part of this path.
+
 The generator uses only tensors generated in memory. It loads no files, downloads no models or bundles, deserializes no checkpoints or pickles, uses no network and touches no restricted data.
 
 **Pin provenance and review.**
@@ -70,7 +84,30 @@ The generator uses only tensors generated in memory. It loads no files, download
 | numpy | 1.24.4 | PyPI; the same as the production pin |
 | Transitive packages | as locked | PyPI only, every wheel hash-pinned, resolved with `--exclude-newer 2026-11-01` |
 
-Python 3.11, not 3.10, is required because the advisory-free `filelock` releases need it. On 30 Nov 2026 an OSV query returned no advisories for any of the 13 resolved packages.
+Python 3.11, not 3.10, is required because the advisory-free `filelock` releases need it.
+
+**Advisory check (30 Nov 2026).** All 13 locked packages were queried in one request to the OSV batch API (`https://api.osv.dev/v1/querybatch`, ecosystem `PyPI`, exact versions). OSV's PyPI data uses public versions, so the local version label was dropped for torch: `2.14.1+cpu` was queried as `2.14.1`. No advisories were returned for any package. To repeat the check:
+
+```python
+import json, re, urllib.request
+pins = {}
+for line in open("env/reference/requirements-hd95-reference.lock"):
+    m = re.match(r"^([A-Za-z0-9._-]+)==(\S+)", line)
+    if m:
+        pins[m.group(1)] = m.group(2)
+pins["torch"] = "2.14.1"  # public version of 2.14.1+cpu
+query = {"queries": [{"package": {"name": k, "ecosystem": "PyPI"}, "version": v} for k, v in pins.items()]}
+req = urllib.request.Request("https://api.osv.dev/v1/querybatch", data=json.dumps(query).encode(),
+                             headers={"Content-Type": "application/json"})
+for (k, v), r in zip(pins.items(), json.load(urllib.request.urlopen(req))["results"]):
+    print(k, v, [x["id"] for x in r.get("vulns", [])])
+```
+
+Limits of this check:
+- OSV aggregates GitHub, PyPA and other advisory databases; it is not a guarantee that no vulnerability exists.
+- It covers advisories published by the date of the query only, so it should be repeated before any regeneration.
+- It does not cover the CPython interpreter or system libraries.
+- The PyTorch CPU wheel is matched to the public `torch` release by version number only.
 
 The originally proposed pin (MONAI 1.3.2, torch 2.4.1+cpu) carried 43 known advisories, so it was replaced through issue #15. Its values on these recipes differ from 1.6.1 by at most 1.9e-6 mm, which is float32 rounding.
 
@@ -82,8 +119,9 @@ MONAI's distances are rounded to float32, whose unit roundoff is 2⁻²⁴ ≈ 6
 
 ## 5. Run record (30 Nov 2026)
 
-Generated in the pinned environment: CPython 3.11.18, Linux x86_64, MONAI 1.6.1, torch 2.14.1+cpu, SciPy 1.15.3, NumPy 1.24.4.
-- `--check` reproduced every committed value exactly (largest difference 0 mm).
+Generated in the pinned environment: CPython 3.11.18, Linux x86_64, MONAI 1.6.1, torch 2.14.1+cpu, SciPy 1.15.3, NumPy 1.24.4. The frozen record lists the full installed closure of 13 packages.
+- `--check` passed: all 27 cases regenerated bit for bit, and the metadata, environment and masks matched.
+- The gate refused an environment with two extra packages (`wheel`, `packaging`) and a Python 3.10 environment before generating anything.
 - A clean install from the lock passed `pip check`.
 - The same values were obtained under CPython 3.10.20 with the same package versions.
 
