@@ -1,0 +1,16 @@
+# Isolated HD95 reference environment (D33, issue #15). NOT a runtime, dev or
+# CI dependency: used only to run tests/reference/monai_hd95_reference.py by
+# hand. Supported combination: CPython 3.11 on Linux x86_64 only.
+#
+# Provenance: torch comes from the official PyTorch CPU wheel index, pinned
+# by exact URL and SHA-256 below; every other package comes from PyPI.
+# numpy matches the production pin. Python 3.11 (not 3.10) because the
+# advisory-free filelock releases need it. Lock with:
+#   uv pip compile --python-version 3.11 --python-platform x86_64-manylinux_2_28 \
+#     --generate-hashes --exclude-newer 2026-11-01T00:00:00Z --no-header \
+#     --index-url https://pypi.org/simple \
+#     env/reference/requirements-hd95-reference.in -o env/reference/requirements-hd95-reference.lock
+monai==1.6.1
+scipy==1.15.3
+numpy==1.24.4
+torch @ https://download.pytorch.org/whl/cpu/torch-2.14.1%2Bcpu-cp311-cp311-manylinux_2_28_x86_64.whl#sha256=5e38154c8896d426a5df58bf2276b603e82184dfae4f54d77dbb212f36e34f37
