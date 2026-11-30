@@ -298,12 +298,16 @@ for c in 'accept|env/reference/requirements-hd95-reference.in|monai==1.6.1' \
   expect "$want" "D33 reference allowlist $path" "$dir"; extra=$((extra + 1))
 done
 
-# Stage 1B (issue #20): the OctreeNCA CPU probe allowlist covers exactly two files.
+# Stage 1B (issue #20): the OctreeNCA reference allowlist covers exactly the CPU and cu126 pairs.
 for c in 'accept|env/reference/requirements-octreenca-1b.in|einops==0.8.1' \
          'accept|env/reference/requirements-octreenca-1b.lock|einops==0.8.1 --hash=sha256:00' \
          'reject|env/reference/requirements-octreenca-1b.txt|einops' \
          'reject|env/reference/requirements-octreenca-1b.in.bak|einops' \
          'reject|env/reference/requirements-octreenca-1b.lock2|einops' \
+         'accept|env/reference/requirements-octreenca-1b-cu126.in|einops==0.8.1' \
+         'accept|env/reference/requirements-octreenca-1b-cu126.lock|einops==0.8.1 --hash=sha256:00' \
+         'reject|env/reference/requirements-octreenca-1b-cu130.lock|einops' \
+         'reject|env/reference/requirements-octreenca-1b-cu126.txt|einops' \
          'reject|env/reference/requirements-octreenca-1b-gpu.lock|einops' \
          'reject|env/reference/requirements-octreenca.lock|einops' \
          'reject|env/reference/sub/requirements-octreenca-1b.lock|einops' \
