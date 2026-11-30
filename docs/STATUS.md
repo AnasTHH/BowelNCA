@@ -3,18 +3,18 @@ project: BowelNCA
 summary: Feature-augmented OctreeNCA for jejunum-ileum MRI segmentation (research, not clinical software).
 state: active
 health: yellow
-phase: Stage 1A (Xavier environment) plus D19 synthetic-only CPU development
-focus: D19 synthetic-only, CPU-only development: P1, P2, P4, P7 and the D32 amendment merged; the D33 HD95 amendment (issue #15) is in review; P8 is next.
+phase: Stage 1A (Xavier environment) plus D19 synthetic-only CPU development; Stage 1B preparation
+focus: OctreeNCA licensing record (D12/D17, issue #20) in review; D19 P8 run manifests (issue #19); D33 final HD95 rules (issue #15).
 next:
-  - Review the D33 HD95 amendment (issue #15); obtain the scientific lead's decisions on the D33 diagonal and empty-reference rules and the provisional D29 strata
+  - Review the D12/D17 licensing record (issue #20), then the Stage 1B reproduction proposal under D18
   - Human administrator completes Stage 1A and publishes the redacted reports/stage_1a.md
-  - Settle the OctreeNCA licensing decision (D17) before Stage 1B
+  - Complete D19 P8 (issue #19) and the final D33 HD95 rules (issue #15); confirm the provisional D29 strata
 blockers:
-  - Stage 1B upstream reproduction is blocked on the OctreeNCA license decision (D17, deadline 2026-12-16)
-waiting_on: Anas (Stage 1A administration, license decision)
-target: 2026-12-16 OctreeNCA licensing decision deadline (D17)
+  - Stage 1B also needs its reproduction proposal accepted plus separate compute and data permissions (D18)
+waiting_on: Anas (Stage 1A administration, review of the licensing record)
+target: Stage 1B reproduction proposal after the licensing record is accepted
 updated: 2026-11-30
-updated_by: Claude (P7 merged; D33 HD95 amendment in review; Anas to confirm)
+updated_by: Claude (licensing record for issue #20; Anas to confirm)
 ---
 
 ## Where we are
@@ -28,13 +28,15 @@ D19 P4 (original-grid inverse mapping, Dice and provisional HD95) merged on 2026
 with green post-merge CI. D19 P7 (deterministic patient-disjoint split tooling, issue #16) merged on
 2026-11-30; its stratum parameters (D29) and allocation are provisional, and no real split exists.
 D33 (owner-reported, 30 Nov 2026) accepts the HD95 convention and penalizes empty predictions with a
-worst-case diagonal; its implementation (issue #15) is in review and HD95 stays provisional until the
-diagonal and empty-reference rules are confirmed. P8 follows.
-Health is yellow only because the D17 licensing deadline gates Stage 1B. The D32 amendment
+worst-case diagonal; its implementation merged on 2026-11-30 at `5adbac8`. The remaining HD95 rules
+(issue #15) are implemented separately; HD95 stays provisional until then. P8 (issue #19) is in progress.
+The upstream OctreeNCA repository added an MIT license at commit `0131eeb`, whose only change on top
+of the Stage 0 commit is that file. The record resolving D12 and satisfying D17 ahead of the 16 Dec
+deadline (`reports/license_review.md`) is in review; upstream stays a separate pinned checkout.
+Health is yellow because no model run exists yet and Stage 1B still needs its proposal and permissions. The D32 amendment
 (owner-reported, 28 Nov 2026) was merged on 2026-11-29 (PR #11; issue #8 closed): no separate data
 steward is needed, the owner holds the restricted data role and the scientific lead approves the
-audit and split. D32 does not authorize Stage 2. Stage 2 entry conditions are not yet verified:
-dataset rights, applicable institutional policy and practical access isolation (DATA_GOVERNANCE.md).
+audit and split. D32 does not authorize Stage 2. Stage 2 entry conditions are not yet verified: dataset rights, applicable institutional policy and practical access isolation (DATA_GOVERNANCE.md).
 
 ## Roadmap
 
@@ -42,7 +44,7 @@ dataset rights, applicable institutional policy and practical access isolation (
 | --- | --- | --- |
 | 0 Jetson inventory and toolchain proposal | done | Approved 2026-11-26 |
 | 1A Xavier environment | in progress (manual, human administrator) | Review before 1B |
-| 1B Upstream reproduction | planned | License status (D12/D17), D18 environment |
+| 1B Upstream reproduction | planned | License record (D12/D17) in review; reproduction proposal, D18 environment, compute and data permissions |
 | 2 Data audit and patient-disjoint split | planned | Owner audit and split, approved by the scientific lead (D32) |
 | 3 GPU benchmark pilot | planned | Requires 1B and 2 |
 | 4 to 6 Arm screen, design freeze, learning curve | planned | Scientific review, separate HPC approval |
