@@ -1,0 +1,19 @@
+# Stage 2 owner-audit environment (S2-1, issue #29). Synthetic-only CI and the
+# owner-run audit in restricted storage. NOT a Xavier, core or dev
+# dependency: the Python 3.8 stacks are unchanged.
+#
+# Supported combination: CPython 3.11 on Linux x86_64 and aarch64.
+# Provenance: every package comes from PyPI, binary wheels only, pinned by
+# SHA-256. numpy matches the production pin. nibabel is the only NIfTI
+# reader; it is imported lazily by bowelnca.audit. pytest and hypothesis
+# (required by tests/python/conftest.py, same pin as env/dev) are test-only;
+# pytest 9.0.3 is the first release without GHSA-6w46-j5rx-g56g (tmpdir handling).
+# Lock with:
+#   uv pip compile --universal --python-version 3.11 --generate-hashes \
+#     --only-binary :all: --exclude-newer 2026-11-01T00:00:00Z --no-header \
+#     --index-url https://pypi.org/simple \
+#     env/reference/requirements-s2-audit.in -o env/reference/requirements-s2-audit.lock
+nibabel==5.3.3
+numpy==1.24.4
+pytest==9.0.3
+hypothesis==6.113.0

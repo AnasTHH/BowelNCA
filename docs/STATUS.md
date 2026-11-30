@@ -47,7 +47,7 @@ audit and split. D32 does not authorize Stage 2. Stage 2 entry conditions are no
 | 0 Jetson inventory and toolchain proposal | done | Approved 2026-11-26 |
 | 1A Xavier environment | report merged 2026-11-30 (PR #27): D21, W2 and D22 core environment done (OpenBLAS kernel override); issue #7 open pending Dr. Iyad's acknowledgment; D23 deferred; hardware-group review before real data | Review before 1B |
 | 1B Upstream reproduction | in progress: synthetic CPU probe PASS 2026-11-30; synthetic GPU validation recipe in review | D12/D17 done; GPU host, compute caps, dataset authorization; reproduction tolerance or approved exception |
-| 2 Data audit and patient-disjoint split | planned | Owner audit and split, approved by the scientific lead (D32) |
+| 2 Data audit and patient-disjoint split | preparing (issue #29): proposal conditionally accepted; synthetic audit tooling (S2-1) in review; no data acquired | S2-0 stop conditions; patient-identity source; owner audit and split, approved by the scientific lead (D32) |
 | 3 GPU benchmark pilot | planned | Requires 1B and 2 |
 | 4 to 6 Arm screen, design freeze, learning curve | planned | Scientific review, separate HPC approval |
 
@@ -57,3 +57,4 @@ audit and split. D32 does not authorize Stage 2. Stage 2 entry conditions are no
 - [`STAGE_GATES.md`](STAGE_GATES.md): stages and sign-off gates
 - [`DECISIONS.md`](DECISIONS.md): approvals and decisions log
 - [`SYNTHETIC_FIXTURES.md`](SYNTHETIC_FIXTURES.md), [`LABEL_MAPPING.md`](LABEL_MAPPING.md), [`EVALUATION_MAPPING_AND_METRICS.md`](EVALUATION_MAPPING_AND_METRICS.md) (with [`HD95_MONAI_REFERENCE.md`](HD95_MONAI_REFERENCE.md)), [`SPLIT_TOOLING.md`](SPLIT_TOOLING.md), [`RUN_MANIFEST.md`](RUN_MANIFEST.md): D19 P1, P2, P4, P7 and P8 package contracts
+- [`DATASET_AUDIT.md`](DATASET_AUDIT.md): Stage 2 duplicate and identity audit tooling (S2-1, synthetic only)

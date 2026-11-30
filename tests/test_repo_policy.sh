@@ -319,5 +319,22 @@ for c in 'accept|env/reference/requirements-octreenca-1b.in|einops==0.8.1' \
   expect "$want" "Stage 1B reference allowlist $path" "$dir"; extra=$((extra + 1))
 done
 
+# Stage 2 S2-1 (issue #29): the audit environment allowlist covers exactly two files.
+for c in 'accept|env/reference/requirements-s2-audit.in|nibabel==5.3.3' \
+         'accept|env/reference/requirements-s2-audit.lock|nibabel==5.3.3 --hash=sha256:00' \
+         'reject|env/reference/requirements-s2-audit.txt|nibabel' \
+         'reject|env/reference/requirements-s2-audit.in.bak|nibabel' \
+         'reject|env/reference/requirements-s2-audit.lock2|nibabel' \
+         'reject|env/reference/requirements-s2-audit-extra.lock|nibabel' \
+         'reject|env/reference/sub/requirements-s2-audit.lock|nibabel' \
+         'reject|env/audit/requirements-s2-audit.lock|nibabel' \
+         'reject|env/requirements-s2-audit.lock|nibabel' \
+         'reject|xenv/reference/requirements-s2-audit.lock|nibabel'; do
+  want="${c%%|*}"; rest="${c#*|}"; path="${rest%%|*}"; content="${rest#*|}"
+  dir="$work/s2ref"; new_fixture_repo "$dir"; mkdir -p "$dir/$(dirname "$path")"
+  printf '%s\n' "$content" > "$dir/$path"; git -C "$dir" add -A
+  expect "$want" "Stage 2 audit allowlist $path" "$dir"; extra=$((extra + 1))
+done
+
 if [ "$fail" -ne 0 ]; then exit 1; fi
 printf 'PASS: repository policy rejects all %d synthetic violations, the private-identifier cases and %d correction cases, and accepts clean content\n' "${#cases[@]}" "$extra"
