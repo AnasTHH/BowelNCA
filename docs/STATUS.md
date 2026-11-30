@@ -4,18 +4,18 @@ summary: Feature-augmented OctreeNCA for jejunum-ileum MRI segmentation (researc
 state: active
 health: yellow
 phase: Stage 1A (Xavier environment) plus D19 synthetic-only CPU development; Stage 1B preparation
-focus: Stage 1B CPU probe recipe and reference lock (issue #20) in review; D19 P8 merged; D33 final HD95 rules (issue #15).
+focus: Stage 1B CPU probe recipe (issue #20) in final review; D19 P8 merged; D33 final HD95 rules (issue #15).
 next:
-  - Review the Stage 1B reference lock and CPU probe recipe (issue #20), then run the one authorized synthetic CPU probe
-  - Stage 1A: fix the D22 smoke-test failure (CPU BLAS matmul returns NaN; GPU path correct) through a reviewed change and a new D22 execution reference (issue #7)
+  - Final review of the Stage 1B CPU probe recipe and one-shot hosted-runner workflow (issue #20); after merge, Anas triggers the one authorized synthetic CPU probe
+  - Stage 1A: one owner-approved D22 re-run with the merged OpenBLAS mitigation (issue #7; first run failed on a CPU BLAS defect, GPU correct)
   - Final D33 HD95 rules (issue #15); confirm the provisional D29 strata
 blockers:
-  - Stage 1A is blocked: the single authorized D22 run failed its CUDA smoke test and was rolled back (issue #7)
+  - Stage 1A is blocked until the D22 re-run passes (issue #7)
   - Stage 1B GPU phases need a confirmed GPU host, compute caps and dataset authorization (D18); the scientific lead decides the reproduction tolerance and any feasibility-first exception
-waiting_on: Anas (Stage 1A administration, Stage 1B GPU host and data decisions); scientific lead (Stage 1B exception)
+waiting_on: Anas (D22 re-run, PR #24 merge and probe trigger, Stage 1B GPU host and data decisions); scientific lead (Stage 1B exception)
 target: first functioning OctreeNCA model run (Stage 1B CPU probe, then GPU checks)
 updated: 2026-11-30
-updated_by: Claude (D12/D17 and P8 merged; Stage 1B lock and CPU probe recipe for issue #20; Anas to confirm)
+updated_by: Claude (Stage 1B probe recipe round 3; OpenBLAS mitigation merged on main; Anas to confirm)
 ---
 
 ## Where we are
@@ -44,8 +44,8 @@ audit and split. D32 does not authorize Stage 2. Stage 2 entry conditions are no
 | Stage | State | Gate |
 | --- | --- | --- |
 | 0 Jetson inventory and toolchain proposal | done | Approved 2026-11-26 |
-| 1A Xavier environment | blocked: D21 and W2 done 2026-11-30; D22 run failed (CPU BLAS NaN), fix pending | Review before 1B |
-| 1B Upstream reproduction | in preparation (CPU probe recipe in review) | D12/D17 done; GPU host, compute caps, dataset authorization; reproduction tolerance or approved exception |
+| 1A Xavier environment | blocked: D21 and W2 done 2026-11-30; first D22 run failed (CPU OpenBLAS defect), mitigation merged, re-run pending | Review before 1B |
+| 1B Upstream reproduction | in preparation (CPU probe recipe in final review) | D12/D17 done; GPU host, compute caps, dataset authorization; reproduction tolerance or approved exception |
 | 2 Data audit and patient-disjoint split | planned | Owner audit and split, approved by the scientific lead (D32) |
 | 3 GPU benchmark pilot | planned | Requires 1B and 2 |
 | 4 to 6 Arm screen, design freeze, learning curve | planned | Scientific review, separate HPC approval |

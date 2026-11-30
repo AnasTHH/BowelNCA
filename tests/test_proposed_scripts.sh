@@ -102,7 +102,7 @@ if [ "\$1" = "-m" ] && [ "\$2" = "pip" ]; then
 fi
 out=""; stage=""; prev=""
 for a in "\$@"; do [ "\$prev" = "--out" ] && out="\$a"; [ "\$prev" = "--stage" ] && stage="\$a"; prev="\$a"; done
-env | grep -E '^(CUDA_HOME|TORCH_HOME|MPLCONFIGDIR|XDG_CACHE_HOME|VIRTUAL_ENV|PATH|LD_LIBRARY_PATH|PIP_NO_CACHE_DIR)=' > "$state/smoke_env.\$stage"
+env | grep -E '^(CUDA_HOME|TORCH_HOME|MPLCONFIGDIR|XDG_CACHE_HOME|VIRTUAL_ENV|PATH|LD_LIBRARY_PATH|PIP_NO_CACHE_DIR|OPENBLAS_CORETYPE)=' > "$state/smoke_env.\$stage"
 if [ -f "$state/smoke_fail" ]; then printf '{"result": "fail", "error": "synthetic"}\n' > "\$out"; exit 1; fi
 [ -f "$state/smoke_nojson" ] && exit 0
 printf '{"result": "pass", "stage": "%s", "torch_cuda_build": "11.4"}\n' "\$stage" > "\$out"
@@ -449,6 +449,11 @@ if grep -qx "CUDA_HOME=$fake_cuda" "$envf" && grep -q "^PATH=$fake_cuda/bin:$cor
    && grep -qx "MPLCONFIGDIR=$core_venv/.cache/matplotlib" "$envf" && grep -qx 'PIP_NO_CACHE_DIR=1' "$envf"; then
   ok "smoke test ran through activate in the scoped research environment"
 else bad "smoke environment not scoped: $(tr '\n' ' ' < "$envf")"; fi
+grep -qx 'OPENBLAS_CORETYPE=CORTEXA57' "$envf" \
+  && ok "smoke test inherited OPENBLAS_CORETYPE=CORTEXA57 from the venv hook (issue #7)" \
+  || bad "smoke test did not see the OpenBLAS kernel override"
+grep -qx 'export OPENBLAS_CORETYPE=CORTEXA57' "$core_venv/bin/bowelnca-env.sh" \
+  && ok "env hook exports the OpenBLAS kernel override" || bad "env hook lacks the OpenBLAS override"
 [ -z "$(find "$WS/tmp" -name 'torch-dl.*')" ] && ok "download directory removed after success" || bad "download dir left"
 grep -q 'bowelnca-env.sh' "$core_venv/bin/activate" && ok "activate sources the scoped env hook" || bad "env hook not wired"
 for t in sudo apt apt-get pip pip3 wget nvpmodel jetson_clocks; do
@@ -493,6 +498,13 @@ for k in torch_version torch_cuda_build cudnn_version device_capability peak_all
   grep -q "$k" "$smoke" || bad "smoke test does not record $k"
 done
 ok "smoke test records torch, CUDA, cuDNN, capability, memory and sci checks"
+for k in openblas_coretype blas_not_initialized_before_check reference_f64_matches_fsum_anchors cpu_gemm gpu_matmul_finite gpu_matmul_allclose_f64_reference 'allow_nan=False'; do
+  grep -q "$k" "$smoke" || bad "smoke test lacks $k"
+done
+ok "smoke test checks the OpenBLAS override, CPU GEMM, GPU finiteness and writes strict JSON"
+# Numerical helpers need NumPy; they are checked in tests/python/test_xavier_smoke_helpers.py
+# (hosted p1-synthetic jobs). This job stays dependency-free.
+[ -f "$repo_root/tests/python/test_xavier_smoke_helpers.py" ] && ok "smoke numerical helper tests present (run under pytest)" || bad "smoke numerical helper tests missing"
 
 # ============================= lock consistency ==================================
 grep -q "sha256:$real_hash" "$repo_root/env/xavier/requirements-xavier-core.lock" \
