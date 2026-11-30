@@ -74,7 +74,9 @@ def test_regenerated_masks_match_and_are_non_empty(recipe):
     assert rec.mask_digest(recipe) == CASES[recipe["name"]]["mask_digest"]
     p, r = rec.masks(recipe)
     assert p.any() and r.any()
-    assert CASES[recipe["name"]]["monai_spacing"] == rec.monai_spacing(recipe)
+    # Rotated recipes build their affine with libm sin/cos, which may differ by an ulp between
+    # platforms, so the recomputed column norms are compared to rounding, not bit for bit.
+    assert rec.monai_spacing(recipe) == pytest.approx(CASES[recipe["name"]]["monai_spacing"], rel=1e-12, abs=0.0)
 
 
 COMPATIBLE = [r for r in rec.RECIPES if rec.monai_compatible(r)]
