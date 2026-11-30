@@ -1,6 +1,6 @@
 # Dataset duplicate and identity audit tooling (Stage 2, S2-1)
 
-`bowelnca.audit` (tool version `bowelnca.audit/1.1.0`) is the tool the project owner runs, in the restricted data role (D32), to re-derive the reported duplicate findings (plan v1.2 section 3.2) before any split. This repository develops and tests it **on synthetic NIfTI volumes only** (issue #29; owner authorization of S2-1, 30 Nov 2026).
+`bowelnca.audit` (tool version `bowelnca.audit/1.2.0`) is the tool the project owner runs, in the restricted data role (D32), to re-derive the reported duplicate findings (plan v1.2 section 3.2) before any split. This repository develops and tests it **on synthetic NIfTI volumes only** (issue #29; owner authorization of S2-1, 30 Nov 2026).
 
 > **No real data here.** No agent and no CI job downloads, opens, processes or transfers the dataset. The owner runs the real audit in verified restricted storage, after the S2-0 stop conditions are recorded and separate entry authority exists. A real audit holds real identifiers, paths and digests, so its output is private by protocol (D31).
 
@@ -47,16 +47,17 @@ The archive is opened once, without following symlinks. The same open file is ha
 
 Extraction writes into a private staging directory with `O_EXCL|O_NOFOLLOW`, streaming within each declared size. The SHA-256 of each extracted file is recorded in `ArchiveInfo.extracted_files`. The staging directory is renamed to `dest_parent/source` only on success; on any failure it is removed.
 
-**Restricted runs are bound to a verified extraction.** `data_class="restricted"` requires an `ArchiveInfo` whose published MD5 matched. `root` must be that archive's extraction root. The inventoried file set must equal the extraction record, and every opened volume's digest must equal its extraction digest. Otherwise the run fails with `extracted_tree_modified`.
+**Restricted runs are bound to a verified extraction.** `data_class="restricted"` requires an `ArchiveInfo` whose published MD5 matched. `root` must be that archive's extraction root. **Before any volume is decoded,** the complete inventoried regular-file set, ignored files such as a README or terms file included, is compared with the extraction record, and every file is re-hashed (opened without following links) and compared with its extraction digest. Missing, unexpected, changed or unreadable files produce a fatal `extracted_tree_modified` finding, the private `extraction_binding` record lists them, and **no volume is decoded**: the audit is returned blocked. Each opened volume's digest is still checked again when it is opened and when a comparison reloads it. The scope stays trusted local POSIX storage; this is drift detection, not a defence against a hostile filesystem.
 
 The command line is for owner use in restricted storage only:
 
 ```
 python -m bowelnca.audit --archive ARCHIVE --published-md5 MD5 --extract-parent EMPTY_DIR \
-    --layout LAYOUT.json [--identity IDENTITY.json] --out-parent PRIVATE_DIR --name RUN
+    --layout LAYOUT.json [--identity IDENTITY.json] [--limits LIMITS.json] \
+    --out-parent PRIVATE_DIR --name RUN
 ```
 
-It validates the output destination, the layout and the identity file before it touches the archive. It parses JSON strictly: duplicate keys and NaN or Infinity are rejected, so a patient mapping cannot be ambiguous. It prints only the aggregate summary and exits 2 when the audit is blocked.
+It validates the output destination, the layout, the identity file and the limits file before it touches the archive. `--limits` takes the owner's privately confirmed resource budget: a JSON object with any subset of the `Limits` fields (`max_members`, `max_member_bytes`, `max_total_bytes`, `max_compression_ratio`, `max_voxels`, `max_near_duplicate_pairs`, `max_working_bytes`, `max_retained_bytes`, `screen_max_voxels`), each a positive integer. Unknown keys, booleans and duplicate keys are refused. The same limits are passed to extraction and to the audit, and are recorded in the private audit. Omitted fields keep their defaults. It parses JSON strictly: duplicate keys and NaN or Infinity are rejected, so a patient mapping cannot be ambiguous. It prints only the aggregate summary and exits 2 when the audit is blocked.
 
 **Layout.** The archive's file naming is not assumed. The owner establishes it after authorized acquisition and passes it as an `AuditLayout`: full-match regular expressions for images and labels (named group `case`), optional alternate labels (`case`, `version`) and files to ignore.
 
@@ -110,11 +111,11 @@ All floats in the audit are `float.hex` text.
   - groups with the same or conflicting patients;
   - repeated patients.
 
-  Every known case contributes, aliases included. A patient is "repeated" when it is linked to more than one distinct image (a duplicate group counts as one image). So a conflicting alias that shares a patient with another image is not hidden. Conflicts stay unresolved.
+  Every known case contributes, aliases included. A patient is "repeated" when it is linked to more than one distinct image (a duplicate group counts as one image). So a conflicting alias that shares a patient with another image is not hidden. Conflicts stay unresolved. A group's known patient IDs are checked first: two or more distinct known patients make the group a `conflict` even when other aliases have no evidence. Each group records `known_distinct_patients` and `members_without_patient` separately; a group is `unknown` only when no conflict is known and some member lacks evidence. No patient is ever inferred for a member without evidence.
 
 ## 5. Resource bounds and honest coverage
 
-At most two volumes are resident at a time. The first pass records facts and digests and discards the arrays. Every comparison reloads its pair, verifies each file's digest against the first pass, and checks the pair's estimated working set against `max_working_bytes` before loading. The only data retained across the audit are the screening subsamples. Their total is capped by `max_retained_bytes`, and each is capped by `screen_max_voxels`. A budget overrun is a fatal `resource_budget_exceeded` finding with private evidence; out-of-memory is never used as a control. The owner confirms the real budget privately before acquisition. The defaults are not a measurement.
+At most two volumes are resident at a time. The first pass records facts and digests and discards the arrays. Every comparison reloads its pair, verifies each file's digest against the first pass, and checks the pair's estimated working set against `max_working_bytes` before loading. The only data retained across the audit are the screening subsamples. Their total is capped by `max_retained_bytes`, and each is capped by `screen_max_voxels`. A budget overrun is a fatal `resource_budget_exceeded` finding with private evidence; out-of-memory is never used as a control. The working and retained bounds are **additive** (the peak estimate is roughly their sum) and estimate only the arrays the audit holds; they are not an absolute cap on process memory, since interpreter, library and decompression overheads come on top. The owner confirms the real budget privately before acquisition and passes it with `--limits`. The defaults are not a measurement.
 
 **Counts** are split into four groups:
 - **Inventoried:** `inventoried_image_files`, `inventoried_label_files`, `inventoried_pairs`, `alternate_label_files`, `ignored_files`.
@@ -124,19 +125,22 @@ At most two volumes are resident at a time. The first pass records facts and dig
   - `duplicate_image_groups`.
   - `excluded_files`: exact-group aliases.
   - `unique_images`: images opened minus aliases. This is an estimate, not an eligibility determination.
-- **`coverage`:** every limitation counter and a `complete` flag. Coverage is complete only when every volume opened, no comparison was refused for budget or geometry, the screen finished and no fatal finding exists. The limitation counters are:
-  - refused comparisons;
-  - undefined correlations (constant or non-finite data);
-  - images with a unique shape that were not screened;
-  - images without a decoded digest;
-  - pairs screened;
-  - whether the screen completed.
+  - `decoded_equal_candidates` and `near_duplicate_pairs`: the number of entries in the corresponding lists.
+- **`coverage`** has no single "complete" flag. It records each limitation counter (refused comparisons, undefined correlations, images with a unique shape that were not screened, images without a decoded digest, unconfirmed exact-group and near-duplicate comparisons, pairs screened, whether the screen finished) and separately scoped results:
+  - `extraction_verified`: `null` without an archive.
+  - `pair_accounting_complete`: every inventoried image and label opened and every pair's geometry was verified.
+  - `exact_group_accounting_complete`: every inventoried image opened and every exact-group candidate was confirmed.
+  - `decoded_equal_check_complete`: exact accounting is complete and every image has a decoded digest.
+  - `near_duplicate_screen`: `status` is `incomplete` or `method_limited`, never complete. `complete_within_method` is true only when the screen finished, no correlation was undefined and no confirmation was refused. The method compares only images with the same canonical shape, so different-shape or resampled near-duplicates are not examined.
+  - `unique_images_established`: exact accounting and the decoded-equal check are complete, the screen is complete within its method, and no decoded-equal or near-duplicate candidate remains unresolved.
+  - `duplicate_investigation_exhaustive`: always `false`.
+  - `scope`: the text condition for each reported quantity.
 
-The re-derived counts are compared with the reported 114 pairs, 11 groups, 12 exclusions and 102 unique scans **only when coverage is complete**. Otherwise every match is `null`, which reads "not established". Evidence is kept even when eligibility differs; counts are never forced.
+Each re-derived count is compared with its reported value (114 pairs, 11 groups, 12 exclusions, 102 unique scans) **only when that quantity is established**: pairs need pair accounting, groups and exclusions need exact-group accounting, and unique images need `unique_images_established`. Otherwise the match is `null`, which reads "not established", and a `coverage_incomplete` finding names the quantities. Unknown comparisons are never counted as verified. Evidence is kept even when eligibility differs; counts are never forced.
 
 ## 6. Outputs
 
-**Private audit.** The audit (`bowelnca.dataset-audit/1`) is published with the P7 pattern. Both `dataset_audit.json` and its `sha256sum` sidecar are written to a 0700 staging directory with mode 0600 and `O_EXCL`, and fsynced. Then one `symlink` makes the complete pair visible as `parent/name`. The write:
+**Private audit.** The audit (`bowelnca.dataset-audit/2`; version 2 replaces the single coverage flag with the scoped fields above and adds `extraction_binding`) is published with the P7 pattern. Both `dataset_audit.json` and its `sha256sum` sidecar are written to a 0700 staging directory with mode 0600 and `O_EXCL`, and fsynced. Then one `symlink` makes the complete pair visible as `parent/name`. The write:
 - never overwrites, including against a concurrent writer that wins the race;
 - removes only its own staging directory on a failure before the commit;
 - reports "published but durability unconfirmed" if only the final directory fsync fails.
@@ -144,8 +148,8 @@ The re-derived counts are compared with the reported 114 pairs, 11 groups, 12 ex
 `read_private_audit` accepts only a symlink to a private staging directory holding exactly the two bounded regular files, with a matching sidecar and canonical, strictly parsed JSON. Two runs on the same tree produce identical bytes. The private audit includes relative paths, per-file digests and the extraction record. It never leaves private storage.
 
 **Public summary.** `public_summary` produces an aggregate-only draft for `reports/duplicate_audit.md`, built from a trusted `run_audit` record. It is meant for human review before publication and is not a general redactor for imported JSON. It contains:
-- the status and coverage;
-- the count table, with "not established" where coverage is incomplete;
+- the status, whether the extraction was re-verified, and each scoped coverage result;
+- the count table, with "not established" for each quantity whose evidence is incomplete;
 - inventory and opened counts;
 - class counts and screen limitations;
 - the identity status;
@@ -183,6 +187,14 @@ A test checks that alphanumeric case IDs, patient IDs, layout directories, file 
 - restricted-run binding and tamper detection;
 - the private pair round trip, an injected second-file failure, a lost race and tampered reads;
 - the command line refusing an existing output and duplicate-key identity before extraction.
+
+Round three adds regressions for:
+- a recorded verified extraction;
+- ignored-file-only drift, a changed volume, added and removed files and an unreadable file, each blocking with no volume decoded;
+- a known patient conflict reported despite an alias without evidence, and a single known patient staying `unknown`;
+- scoped matches: an unresolved decoded-equal or near-duplicate candidate, or an undefined correlation, leaves `unique_images` not established while established quantities are still compared;
+- `decoded_equal_candidates` and `near_duplicate_pairs` counts taken from the actual lists;
+- the `--limits` file: invalid input refused before extraction, and the same limits applied to extraction and audit.
 
 ## 8. Open items (not decided here)
 

@@ -60,14 +60,15 @@ from bowelnca import labels as _labels
 from bowelnca import metrics as _metrics
 from bowelnca import splits as _splits
 
-AUDIT_TOOL_VERSION = "bowelnca.audit/1.1.0"
-AUDIT_SCHEMA_VERSION = "bowelnca.dataset-audit/1"
+AUDIT_TOOL_VERSION = "bowelnca.audit/1.2.0"
+AUDIT_SCHEMA_VERSION = "bowelnca.dataset-audit/2"
 VOXEL_DIGEST_VERSION = "bowelnca.audit.voxels/1"
 DECODED_DIGEST_VERSION = "bowelnca.audit.decoded/1"
 
 #: Counts reported by the 25 Nov v1.1 source document (plan v1.2 section 3.2).
-#: Preliminary external observations to be re-derived, never assumed. The
-#: re-derived values are compared only when coverage is complete.
+#: Preliminary external observations to be re-derived, never assumed. Each
+#: re-derived value is compared only when the evidence for that particular
+#: quantity is complete (see ``_counts``); otherwise its match is ``None``.
 REPORTED_COUNTS = types.MappingProxyType({
     "image_label_pairs": 114,
     "duplicate_image_groups": 11,
@@ -140,7 +141,10 @@ class Limits:
     volume or one pairwise comparison (at most two volumes are resident).
     ``max_retained_bytes`` bounds everything kept across the whole audit (the
     near-duplicate screening subsamples). ``screen_max_voxels`` bounds one
-    subsample.
+    subsample. The working and retained bounds are additive (peak estimate
+    is about their sum) and they are estimates of the arrays the audit
+    holds, not an absolute cap on process RSS: interpreter, library and
+    decompression overheads come on top.
     """
 
     max_members: int = 2000
@@ -977,7 +981,9 @@ class _Ctx:
                             "correlation_undefined": 0, "near_duplicate_pairs_screened": 0,
                             "near_duplicate_screen_complete": True,
                             "images_not_screened_unique_shape": 0,
-                            "images_without_decoded_digest": 0}
+                            "images_without_decoded_digest": 0,
+                            "exact_group_confirmations_incomplete": 0,
+                            "near_duplicate_confirmations_incomplete": 0}
 
     def load_pair(self, ka, kb):
         """Reload two volumes for a comparison, within the working budget."""
@@ -1002,6 +1008,43 @@ class _Ctx:
                 return None
             out.append(vol)
         return out
+
+
+def _hash_regular_file(path):
+    """SHA-256 of a regular file opened without following links."""
+    fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file")
+        h = hashlib.sha256()
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            for chunk in iter(lambda: f.read(_CHUNK), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def _verify_extraction(root, inv, archive):
+    """Compare the complete inventoried file set and every file digest with the
+    extraction record (ignored files included). Trusted local POSIX storage."""
+    expected = archive.extracted_files
+    found = set(inv.all_files)
+    out = {"checked_files": 0,
+           "missing": sorted(set(expected) - found),
+           "unexpected": sorted(found - set(expected)),
+           "changed": [], "unreadable": []}
+    for rel in sorted(found & set(expected)):
+        try:
+            digest = _hash_regular_file(os.path.join(root, *rel.split("/")))
+        except OSError:
+            out["unreadable"].append(rel)
+            continue
+        out["checked_files"] += 1
+        if digest != expected[rel]:
+            out["changed"].append(rel)
+    out["verified"] = not (out["missing"] or out["unexpected"] or out["changed"] or out["unreadable"])
+    return out
 
 
 def run_audit(root, layout, archive=None, identity=None, limits=None, data_class="synthetic"):
@@ -1029,9 +1072,15 @@ def run_audit(root, layout, archive=None, identity=None, limits=None, data_class
     inv = inventory(root, layout)
     ctx = _Ctx(root, limits)
     ctx.findings.extend(inv.findings)
-    if archive is not None and set(inv.all_files) != set(archive.extracted_files):
-        ctx.findings.append(_finding("extracted_tree_modified", SEVERITY_FATAL,
-                                     detail="files differ from the extraction record"))
+    # Bind the whole tree (ignored files included) to the extraction record
+    # before any volume is decoded; on drift or I/O failure nothing is decoded.
+    binding = None if archive is None else _verify_extraction(root, inv, archive)
+    if binding is not None and not binding["verified"]:
+        ctx.findings.append(_finding("extracted_tree_modified", SEVERITY_FATAL, detail=(
+            "tree differs from the extraction record (%d missing, %d unexpected, %d changed, "
+            "%d unreadable); no volume was decoded" % (
+                len(binding["missing"]), len(binding["unexpected"]), len(binding["changed"]),
+                len(binding["unreadable"])))))
 
     cases = {}
     screens = {}
@@ -1061,7 +1110,10 @@ def run_audit(root, layout, archive=None, identity=None, limits=None, data_class
                 screens[case] = sub
         return facts
 
-    for case in sorted(set(inv.images) | set(inv.labels), key=_case_sort_key):
+    decodable = sorted(set(inv.images) | set(inv.labels), key=_case_sort_key)
+    if binding is not None and not binding["verified"]:
+        decodable = []
+    for case in decodable:
         rec = {"case_id": case, "numeric_id": _numeric_or_none(case)}
         if case in inv.images:
             rec["image"] = visit(case, ROLE_IMAGE, inv.images[case], (case, ROLE_IMAGE))
@@ -1101,17 +1153,16 @@ def run_audit(root, layout, archive=None, identity=None, limits=None, data_class
     screens.clear()
     _annotation_versions(ctx, cases, groups)
     identity_block = _identity(ctx, cases, groups, identity)
-    counts, coverage = _counts(ctx, inv, cases, groups)
+    counts, coverage, matches = _counts(ctx, inv, cases, groups, decoded, near, binding)
     findings = ctx.findings
-    matches = {k: (counts[k] == v if coverage["complete"] else None) for k, v in REPORTED_COUNTS.items()}
-    if coverage["complete"] and not all(matches.values()):
+    if any(v is False for v in matches.values()):
         findings.append(_finding("counts_differ_from_report", SEVERITY_REVIEW, detail=", ".join(
             "%s %d (reported %d)" % (k, counts[k], REPORTED_COUNTS[k]) for k in REPORTED_COUNTS
-            if not matches[k])))
-    if not coverage["complete"]:
+            if matches[k] is False)))
+    if any(v is None for v in matches.values()):
         findings.append(_finding("coverage_incomplete", SEVERITY_REVIEW, detail=(
-            "re-derived counts are not compared with the report: some volumes or comparisons are "
-            "missing")))
+            "not established, so not compared with the report: " + ", ".join(
+                k for k in REPORTED_COUNTS if matches[k] is None))))
     findings.sort(key=lambda f: (f["severity"] != SEVERITY_FATAL, f["code"], f["cases"], f["detail"]))
     fatal = any(f["severity"] == SEVERITY_FATAL for f in findings)
     return {
@@ -1127,6 +1178,7 @@ def run_audit(root, layout, archive=None, identity=None, limits=None, data_class
             "md5_matches_published": archive.md5_matches_published, "n_files": archive.n_files,
             "total_uncompressed_bytes": archive.total_uncompressed_bytes,
             "extracted_files": {k: archive.extracted_files[k] for k in sorted(archive.extracted_files)}},
+        "extraction_binding": binding,
         "layout": layout.as_dict(),
         "limits": dataclasses.asdict(limits),
         "geometry_atol_mm": float(GEOMETRY_ATOL_MM).hex(),
@@ -1170,6 +1222,7 @@ def _duplicate_groups(ctx, cases):
         for other in members[1:]:
             pair = ctx.load_pair((members[0], ROLE_IMAGE), (other, ROLE_IMAGE))
             if pair is None:
+                ctx.limitations["exact_group_confirmations_incomplete"] += 1
                 continue
             a, b = pair
             # Independent of the digest: compare the arrays themselves.
@@ -1178,6 +1231,7 @@ def _duplicate_groups(ctx, cases):
                     and bool(np.array_equal(a.canonical, b.canonical)):
                 confirmed.append(other)
             else:
+                ctx.limitations["exact_group_confirmations_incomplete"] += 1
                 ctx.findings.append(_finding("digest_confirmation_failed", SEVERITY_FATAL, [members[0], other]))
             del pair, a, b
         if len(confirmed) < 2:
@@ -1285,6 +1339,7 @@ def _near_duplicates(ctx, cases, groups, screens):
                     continue
                 pair = ctx.load_pair((a, ROLE_IMAGE), (b, ROLE_IMAGE))
                 if pair is None:
+                    ctx.limitations["near_duplicate_confirmations_incomplete"] += 1
                     continue
                 va, vb = pair
                 with np.errstate(all="ignore"):
@@ -1368,16 +1423,23 @@ def _identity(ctx, cases, groups, identity):
     group_status = []
     image_unit = {}
     for g in groups:
-        ps = [known.get(m) for m in g["members"]]
-        if any(p is None for p in ps):
-            st = "unknown"
-        elif len(set(ps)) == 1:
-            st = "same_patient"
-        else:
+        # Known conflicts are reported first; missing evidence is recorded
+        # separately and never hides them, and no patient is inferred.
+        distinct = {known[m] for m in g["members"] if m in known}
+        n_missing = sum(1 for m in g["members"] if m not in known)
+        if len(distinct) > 1:
             st = "conflict"
             findings.append(_finding("duplicate_identity_conflict", SEVERITY_REVIEW, g["members"],
-                                     "identical image under different patient IDs"))
-        group_status.append({"group_id": g["group_id"], "status": st})
+                                     "identical image under %d different patient IDs%s" % (
+                                         len(distinct), "" if not n_missing else
+                                         "; %d alias(es) without evidence" % n_missing)))
+        elif n_missing:
+            st = "unknown"
+        else:
+            st = "same_patient"
+        group_status.append({"group_id": g["group_id"], "status": st,
+                             "known_distinct_patients": len(distinct),
+                             "members_without_patient": n_missing})
         for m in g["members"]:
             image_unit[m] = g["group_id"]
     # Every known case contributes (aliases included): patient -> distinct image units.
@@ -1400,17 +1462,29 @@ def _identity(ctx, cases, groups, identity):
             "group_status": group_status}
 
 
-def _counts(ctx, inv, cases, groups):
+def _counts(ctx, inv, cases, groups, decoded, near, binding):
+    """Re-derived counts, scoped coverage and per-quantity report matches.
+
+    Each reported quantity is compared only when the evidence for that
+    quantity is complete; otherwise its match is ``None`` (not established).
+    Near-duplicate evidence is a screen and is never exhaustive.
+    """
     def ok(c, role):
         return (c, role) in ctx.ok
 
+    lim = dict(ctx.limitations)
     verified_pairs = 0
+    pairs_all_verified = True
     for c, rec in cases.items():
-        lab = rec.get("label") or {}
-        al = lab.get("alignment") or {}
+        if "image" not in rec or "label" not in rec:
+            continue
+        al = rec["label"].get("alignment") or {}
+        if not al.get("verified"):
+            pairs_all_verified = False
         if ok(c, ROLE_IMAGE) and ok(c, ROLE_LABEL) and al.get("verified") and al.get("canonical_grid_equal"):
             verified_pairs += 1
     images_ok = sum(1 for c in cases if ok(c, ROLE_IMAGE))
+    labels_ok = sum(1 for c in cases if ok(c, ROLE_LABEL))
     excluded = sum(len(g["members"]) - 1 for g in groups)
     counts = {
         "inventoried_image_files": len(inv.images),
@@ -1419,26 +1493,57 @@ def _counts(ctx, inv, cases, groups):
         "alternate_label_files": sum(len(v) for v in inv.alternates.values()),
         "ignored_files": inv.n_ignored,
         "images_opened_ok": images_ok,
-        "labels_opened_ok": sum(1 for c in cases if ok(c, ROLE_LABEL)),
+        "labels_opened_ok": labels_ok,
         "alternates_opened_ok": sum(1 for k in ctx.ok if k[1] == ROLE_ALTERNATE),
         "image_label_pairs": verified_pairs,
         "duplicate_image_groups": len(groups),
         "excluded_files": excluded,
         "unique_images": images_ok - excluded,
-        "decoded_equal_candidates": 0,
-        "near_duplicate_pairs": 0,
+        "decoded_equal_candidates": len(decoded),
+        "near_duplicate_pairs": len(near),
     }
-    volumes = len(ctx.facts)
-    lim = dict(ctx.limitations)
-    complete = (len(ctx.ok) == volumes and lim["comparisons_refused_budget"] == 0
-                and lim["comparisons_refused_geometry"] == 0 and lim["near_duplicate_screen_complete"]
-                and not any(f["severity"] == SEVERITY_FATAL for f in ctx.findings))
+    extraction_ok = binding is None or binding["verified"]
+    images_complete = extraction_ok and images_ok == len(inv.images)
+    labels_complete = extraction_ok and labels_ok == len(inv.labels)
+    pair_complete = images_complete and labels_complete and pairs_all_verified
+    exact_complete = images_complete and lim["exact_group_confirmations_incomplete"] == 0
+    decoded_complete = exact_complete and lim["images_without_decoded_digest"] == 0
+    screen_within_method = (images_complete and lim["near_duplicate_screen_complete"]
+                            and lim["correlation_undefined"] == 0
+                            and lim["near_duplicate_confirmations_incomplete"] == 0)
+    unique_established = (exact_complete and decoded_complete and screen_within_method
+                          and not decoded and not near)
+    established = {"image_label_pairs": pair_complete, "duplicate_image_groups": exact_complete,
+                   "excluded_files": exact_complete, "unique_images": unique_established}
+    matches = {k: (counts[k] == v if established[k] else None) for k, v in REPORTED_COUNTS.items()}
     coverage = dict(lim)
-    coverage.update({"volumes_inventoried": volumes, "volumes_opened_ok": len(ctx.ok), "complete": complete,
-                     "scope": "image_label_pairs counts verified, aligned pairs; unique_images is "
-                              "images opened minus exact-group aliases and is an estimate, not an "
-                              "eligibility determination"})
-    return counts, coverage
+    coverage.update({
+        "volumes_inventoried": len(ctx.facts),
+        "volumes_opened_ok": len(ctx.ok),
+        "extraction_verified": None if binding is None else binding["verified"],
+        "pair_accounting_complete": pair_complete,
+        "exact_group_accounting_complete": exact_complete,
+        "decoded_equal_check_complete": decoded_complete,
+        "near_duplicate_screen": {
+            "status": "method_limited" if screen_within_method else "incomplete",
+            "complete_within_method": screen_within_method,
+            "method": "subsample correlation screen within the same canonical shape, full-array "
+                      "confirmation; different-shape and resampled near-duplicates are not examined"},
+        "unique_images_established": unique_established,
+        "duplicate_investigation_exhaustive": False,
+        "scope": {
+            "image_label_pairs": "verified, aligned pairs; established when every image and label "
+                                 "opened and every pair's geometry was verified",
+            "duplicate_image_groups": "exact groups (dtype and scaling are part of identity); "
+                                      "established when every image opened and every group was confirmed",
+            "excluded_files": "aliases in exact groups; same condition as duplicate_image_groups",
+            "unique_images": "images opened minus exact aliases, an estimate; established only when "
+                             "exact accounting and the decoded-equal check are complete, the screen "
+                             "is complete within its method and no candidate remains unresolved; "
+                             "never an eligibility determination",
+        },
+    })
+    return counts, coverage, matches
 
 
 # --------------------------------------------------------------------------
@@ -1610,7 +1715,10 @@ def public_summary(audit):
 
     def match(k):
         v = audit["counts_match_report"][k]
-        return "not established (coverage incomplete)" if v is None else ("yes" if v else "**no**")
+        return "not established" if v is None else ("yes" if v else "**no**")
+
+    def yn(v):
+        return "yes" if v else "**no**"
 
     lines = [
         "# Dataset audit summary (aggregate only, draft for human review)",
@@ -1621,8 +1729,18 @@ def public_summary(audit):
         "- Published archive checksum matched: %s" % (
             "not checked" if audit["archive"] is None or audit["archive"]["md5_matches_published"] is None
             else "yes"),
-        "- Coverage complete: %s (volumes opened %d of %d)" % (
-            "yes" if cov["complete"] else "**no**", cov["volumes_opened_ok"], cov["volumes_inventoried"]),
+        "- Extraction re-verified before decoding: %s" % (
+            "not applicable" if cov["extraction_verified"] is None
+            else ("yes" if cov["extraction_verified"] else "**no** (nothing decoded)")),
+        "- Volumes opened %d of %d; pair accounting complete: %s; exact-group accounting "
+        "complete: %s; decoded-equal check complete: %s" % (
+            cov["volumes_opened_ok"], cov["volumes_inventoried"], yn(cov["pair_accounting_complete"]),
+            yn(cov["exact_group_accounting_complete"]), yn(cov["decoded_equal_check_complete"])),
+        "- Near-duplicate evidence: %s (complete within method: %s); duplicate investigation "
+        "exhaustive: no; unique-image count established: %s" % (
+            cov["near_duplicate_screen"]["status"].replace("_", "-"),
+            yn(cov["near_duplicate_screen"]["complete_within_method"]),
+            yn(cov["unique_images_established"])),
         "",
         "| Quantity | Re-derived | Reported (v1.1, unverified) | Match |",
         "|---|---|---|---|",
@@ -1681,6 +1799,16 @@ def _load_identity(path):
     return IdentityEvidence(d["source"], d["patient_of"])
 
 
+def _load_limits(path):
+    """Owner-confirmed private resource budget: a JSON object with a subset of
+    the ``Limits`` fields, each a positive integer; unknown keys are refused."""
+    d = _read_json_file(path)
+    names = {f.name for f in dataclasses.fields(Limits)}
+    if type(d) is not dict or not set(d) <= names:
+        raise AuditError("limits file must be an object with only these keys: " + ", ".join(sorted(names)))
+    return Limits(**d)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(
         prog="python -m bowelnca.audit",
@@ -1691,6 +1819,8 @@ def main(argv=None):
     p.add_argument("--extract-parent", required=True, help="empty directory outside any Git tree")
     p.add_argument("--layout", required=True, help="JSON layout file confirmed by the owner")
     p.add_argument("--identity", help="optional JSON patient grouping from an authoritative source")
+    p.add_argument("--limits", help="optional JSON resource budget confirmed privately by the owner; "
+                                     "the same limits apply to extraction and audit")
     p.add_argument("--out-parent", required=True)
     p.add_argument("--name", required=True)
     args = p.parse_args(argv)
@@ -1698,8 +1828,9 @@ def main(argv=None):
     _check_output_destination(args.out_parent, args.name)
     layout = AuditLayout.from_dict(_read_json_file(args.layout))
     identity = _load_identity(args.identity) if args.identity else None
-    info = extract_archive(args.archive, args.extract_parent, args.published_md5)
-    audit = run_audit(info.extracted_root, layout, archive=info, identity=identity,
+    limits = _load_limits(args.limits) if args.limits else Limits()
+    info = extract_archive(args.archive, args.extract_parent, args.published_md5, limits=limits)
+    audit = run_audit(info.extracted_root, layout, archive=info, identity=identity, limits=limits,
                       data_class="restricted")
     write_private_audit(args.out_parent, args.name, audit)
     sys.stdout.write(public_summary(audit))

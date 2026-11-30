@@ -105,7 +105,12 @@ def test_clean_cohort_is_ready_for_review_never_resolved(tmp_path):
     assert case["label"]["alignment"] == {"verified": True, "canonical_grid_equal": True,
                                           "stored_grid_equal": True}
     assert "spacing_mm" in case["image"] and case["image"]["geometry_verified_mm"] is True
-    assert audit["coverage"]["complete"] is True
+    cov = audit["coverage"]
+    assert cov["pair_accounting_complete"] and cov["exact_group_accounting_complete"]
+    assert cov["unique_images_established"] is True
+    assert cov["near_duplicate_screen"]["status"] == "method_limited"
+    assert cov["duplicate_investigation_exhaustive"] is False and "complete" not in cov
+    assert audit["counts"]["decoded_equal_candidates"] == 0 and audit["counts"]["near_duplicate_pairs"] == 0
     assert audit["eligibility_established"] is False
     assert re.fullmatch(r"[0-9a-f]{64}", case["image"]["file_sha256"])
 
@@ -183,6 +188,8 @@ def test_near_duplicate_is_flagged_not_merged(tmp_path):
     audit = A.run_audit(str(root), LAYOUT)
     assert audit["duplicate_groups"] == []
     assert [n["cases"] for n in audit["near_duplicates"]] == [["1", "7"]]
+    assert audit["counts"]["near_duplicate_pairs"] == 1
+    assert audit["counts_match_report"]["unique_images"] is None
     assert "suspicious_near_duplicate" in _codes(audit, A.SEVERITY_REVIEW)
 
 
@@ -405,7 +412,7 @@ def test_non_mm_label_blocks_alignment_and_dice(tmp_path, unit):
     assert lv["compared"] is False and "target_dice" not in lv
     alt = next(c for c in audit["cases"] if c["case_id"] == "1")["alternate_labels"][0]
     assert alt["comparison_with_primary"]["compared"] is False
-    assert audit["coverage"]["complete"] is False
+    assert audit["coverage"]["pair_accounting_complete"] is False
     assert audit["counts_match_report"]["image_label_pairs"] is None
 
 
@@ -471,6 +478,11 @@ def test_decoded_equal_under_different_encoding_is_a_candidate_not_merged(tmp_pa
     assert [d["cases"] for d in audit["decoded_equal_candidates"]] == [["1", "8"]]
     assert "decoded_equal_encoding_differs" in _codes(audit, A.SEVERITY_REVIEW)
     assert audit["counts"]["unique_images"] == 3   # never merged
+    assert audit["counts"]["decoded_equal_candidates"] == 1
+    # An unresolved candidate means the unique-image count is not established.
+    assert audit["coverage"]["exact_group_accounting_complete"] is True
+    assert audit["counts_match_report"]["unique_images"] is None
+    assert audit["counts_match_report"]["duplicate_image_groups"] is False
 
 
 def test_constant_images_record_undefined_correlation(tmp_path):
@@ -480,6 +492,10 @@ def test_constant_images_record_undefined_correlation(tmp_path):
         _save(str(root / "labels" / ("%d.nii.gz" % i)), np.array(_BASE.labels))
     audit = A.run_audit(str(root), LAYOUT)
     assert audit["coverage"]["correlation_undefined"] >= 1
+    assert audit["coverage"]["near_duplicate_screen"]["status"] == "incomplete"
+    assert audit["coverage"]["unique_images_established"] is False
+    assert audit["counts_match_report"]["unique_images"] is None
+    assert audit["counts_match_report"]["image_label_pairs"] is False   # pairs are still established
 
 
 def test_alias_identity_is_not_dropped(tmp_path):
@@ -499,7 +515,8 @@ def test_working_budget_blocks_cleanly(tmp_path):
     assert audit["status"] == A.STATUS_BLOCKED
     assert "resource_budget_exceeded" in _codes(audit, A.SEVERITY_FATAL)
     assert audit["counts"]["images_opened_ok"] == 0 and audit["counts"]["unique_images"] == 0
-    assert audit["coverage"]["complete"] is False
+    assert audit["coverage"]["exact_group_accounting_complete"] is False
+    assert set(audit["counts_match_report"].values()) == {None}
 
 
 def test_pairwise_budget_refuses_comparison(tmp_path):
@@ -508,6 +525,8 @@ def test_pairwise_budget_refuses_comparison(tmp_path):
     one = _BASE.image.size * (2 * 4 + 16)
     audit = A.run_audit(str(root), LAYOUT, limits=A.Limits(max_working_bytes=one + 10))
     assert audit["coverage"]["comparisons_refused_budget"] >= 1
+    assert audit["coverage"]["exact_group_confirmations_incomplete"] >= 1
+    assert audit["counts_match_report"]["duplicate_image_groups"] is None
     assert audit["status"] == A.STATUS_BLOCKED
 
 
@@ -525,7 +544,7 @@ def test_failed_image_is_not_counted(tmp_path):
     c = audit["counts"]
     assert c["inventoried_image_files"] == 3 and c["images_opened_ok"] == 2
     assert c["unique_images"] == 2 and c["image_label_pairs"] == 2
-    assert audit["coverage"]["complete"] is False
+    assert audit["coverage"]["pair_accounting_complete"] is False
     assert set(audit["counts_match_report"].values()) == {None}
     assert "not established" in A.public_summary(audit)
 
@@ -635,3 +654,142 @@ def test_cli_validates_output_and_inputs_before_extraction(tmp_path):
     with pytest.raises(A.AuditError, match="duplicate"):
         A.main(base + ["--name", "run2", "--identity", str(ident)])
     assert os.listdir(str(tmp_path / "x")) == []
+
+
+# --------------------------------------------------------------------------
+# Round-3 regressions (review of c67c59d: R2-1 binding, R2-2 identity, R2-3 coverage)
+# --------------------------------------------------------------------------
+
+
+def _extracted(tmp_path, n=2):
+    root = _tree(tmp_path, n)
+    arc = tmp_path / "a.zip"
+    _zip_tree(root, arc)
+    (tmp_path / "x").mkdir()
+    return A.extract_archive(str(arc), str(tmp_path / "x"))
+
+
+def _count_decoding(monkeypatch):
+    calls = []
+    real = A._open_volume
+
+    def counting(*a, **k):
+        calls.append(a[0])
+        return real(*a, **k)
+
+    monkeypatch.setattr(A, "_open_volume", counting)
+    return calls
+
+
+def test_verified_extraction_is_recorded(tmp_path):
+    info = _extracted(tmp_path)
+    audit = A.run_audit(info.extracted_root, LAYOUT, archive=info)
+    b = audit["extraction_binding"]
+    assert b["verified"] is True and b["checked_files"] == len(info.extracted_files)
+    assert audit["coverage"]["extraction_verified"] is True
+    assert "extracted_tree_modified" not in _codes(audit)
+
+
+def test_ignored_file_only_drift_blocks_before_decoding(tmp_path, monkeypatch):
+    info = _extracted(tmp_path)
+    with open(os.path.join(info.extracted_root, "README.txt"), "a") as f:
+        f.write("x")
+    calls = _count_decoding(monkeypatch)
+    audit = A.run_audit(info.extracted_root, LAYOUT, archive=info)
+    assert calls == []
+    assert audit["status"] == A.STATUS_BLOCKED
+    assert audit["extraction_binding"]["changed"] == ["README.txt"]
+    assert "extracted_tree_modified" in _codes(audit, A.SEVERITY_FATAL)
+    assert set(audit["counts_match_report"].values()) == {None}
+    assert "nothing decoded" in A.public_summary(audit)
+
+
+def test_changed_volume_is_never_decoded(tmp_path, monkeypatch):
+    info = _extracted(tmp_path)
+    _save(os.path.join(info.extracted_root, "labels", "2.nii.gz"), np.zeros(_BASE.labels.shape, np.uint8))
+    calls = _count_decoding(monkeypatch)
+    audit = A.run_audit(info.extracted_root, LAYOUT, archive=info)
+    assert calls == []
+    assert audit["extraction_binding"]["changed"] == ["labels/2.nii.gz"]
+    assert audit["cases"] == [] and audit["status"] == A.STATUS_BLOCKED
+
+
+def test_added_and_removed_files_block_before_decoding(tmp_path, monkeypatch):
+    info = _extracted(tmp_path)
+    os.remove(os.path.join(info.extracted_root, "README.txt"))
+    with open(os.path.join(info.extracted_root, "extra.txt"), "w") as f:
+        f.write("x")
+    calls = _count_decoding(monkeypatch)
+    audit = A.run_audit(info.extracted_root, LAYOUT, archive=info)
+    assert calls == []
+    b = audit["extraction_binding"]
+    assert b["missing"] == ["README.txt"] and b["unexpected"] == ["extra.txt"]
+
+
+def test_unreadable_extracted_file_blocks_before_decoding(tmp_path, monkeypatch):
+    info = _extracted(tmp_path)
+    real = A._hash_regular_file
+
+    def failing(path):
+        if path.endswith("README.txt"):
+            raise OSError(5, "injected")
+        return real(path)
+
+    monkeypatch.setattr(A, "_hash_regular_file", failing)
+    calls = _count_decoding(monkeypatch)
+    audit = A.run_audit(info.extracted_root, LAYOUT, archive=info)
+    assert calls == [] and audit["extraction_binding"]["unreadable"] == ["README.txt"]
+    assert audit["status"] == A.STATUS_BLOCKED
+
+
+def test_known_conflict_is_reported_despite_a_missing_alias(tmp_path):
+    root = _tree(tmp_path, 2)
+    _copy(root, 1, 5)
+    _copy(root, 1, 9)
+    ev = A.IdentityEvidence("synthetic", {"1": "P1", "5": "P2", "2": "P3"})   # alias 9 unknown
+    audit = A.run_audit(str(root), LAYOUT, identity=ev)
+    gs = audit["identity"]["group_status"][0]
+    assert gs == {"group_id": "dup001", "status": "conflict", "known_distinct_patients": 2,
+                  "members_without_patient": 1}
+    assert "duplicate_identity_conflict" in _codes(audit)
+    assert "patient_identity_incomplete" in _codes(audit)
+    case9 = next(c for c in audit["cases"] if c["case_id"] == "9")
+    assert "patient_id" not in case9   # never inferred
+    assert audit["duplicate_groups"][0]["candidate_approved"] is False
+
+
+def test_one_known_patient_with_missing_alias_stays_unknown(tmp_path):
+    root = _tree(tmp_path, 2)
+    _copy(root, 1, 5)
+    ev = A.IdentityEvidence("synthetic", {"1": "P1", "2": "P2"})
+    gs = A.run_audit(str(root), LAYOUT, identity=ev)["identity"]["group_status"][0]
+    assert gs["status"] == "unknown" and gs["members_without_patient"] == 1
+
+
+def test_cli_limits_file_is_validated_and_applied(tmp_path):
+    root = _tree(tmp_path, 1)
+    arc = tmp_path / "a.zip"
+    _zip_tree(root, arc)
+    with open(str(arc), "rb") as f:
+        md5 = hashlib.md5(f.read()).hexdigest()
+    for d in ("x", "out"):
+        (tmp_path / d).mkdir()
+    lay = tmp_path / "layout.json"
+    lay.write_text(json.dumps(LAYOUT.as_dict()))
+    base = ["--archive", str(arc), "--published-md5", md5, "--extract-parent", str(tmp_path / "x"),
+            "--layout", str(lay), "--out-parent", str(tmp_path / "out"), "--name", "run1"]
+    lim = tmp_path / "limits.json"
+    for bad in ('{"max_members": 0}', '{"max_ram": 5}', '{"max_members": true}', '[1]',
+                '{"max_members": 5, "max_members": 6}'):
+        lim.write_text(bad)
+        with pytest.raises(A.AuditError):
+            A.main(base + ["--limits", str(lim)])
+        assert os.listdir(str(tmp_path / "x")) == []
+    lim.write_text('{"max_members": 1}')   # applied to extraction: 3 files exceed it
+    with pytest.raises(A.ArchiveError, match="members"):
+        A.main(base + ["--limits", str(lim)])
+    assert os.listdir(str(tmp_path / "x")) == []
+    lim.write_text('{"max_working_bytes": 1000}')   # applied to the audit
+    assert A.main(base + ["--limits", str(lim)]) == 2
+    got = A.read_private_audit(str(tmp_path / "out"), "run1")
+    assert got["limits"]["max_working_bytes"] == 1000
