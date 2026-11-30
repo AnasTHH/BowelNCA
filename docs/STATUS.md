@@ -4,18 +4,18 @@ summary: Feature-augmented OctreeNCA for jejunum-ileum MRI segmentation (researc
 state: active
 health: yellow
 phase: Stage 1A (Xavier environment) plus D19 synthetic-only CPU development; Stage 1B preparation
-focus: Stage 1B CPU probe recipe (issue #20) in final review; D19 P8 merged; D33 final HD95 rules (issue #15).
+focus: Stage 1B CPU probe recipe (issue #20) accepted, awaiting merge; Stage 1A report after the passed D22 run; D33 final HD95 rules (issue #15).
 next:
-  - Final review of the Stage 1B CPU probe recipe and one-shot hosted-runner workflow (issue #20); after merge, Anas triggers the one authorized synthetic CPU probe
-  - Stage 1A: one owner-approved D22 re-run with the merged OpenBLAS mitigation (issue #7; first run failed on a CPU BLAS defect, GPU correct)
+  - Stage 1B: merge PR #24 (accepted), then Anas dispatches the one authorized synthetic CPU probe (issue #20)
+  - Stage 1A: draft and review the Stage 1A report (D22 core environment passed 2026-11-30); D23 stays separately gated (issue #7)
   - Final D33 HD95 rules (issue #15); confirm the provisional D29 strata
 blockers:
-  - Stage 1A is blocked until the D22 re-run passes (issue #7)
+  - Before any real-data access: reassess the research account's extra hardware groups (accepted for the bounded D22 test only)
   - Stage 1B GPU phases need a confirmed GPU host, compute caps and dataset authorization (D18); the scientific lead decides the reproduction tolerance and any feasibility-first exception
-waiting_on: Anas (D22 re-run, PR #24 merge and probe trigger, Stage 1B GPU host and data decisions); scientific lead (Stage 1B exception)
+waiting_on: Anas (PR #24 merge and probe dispatch, Stage 1A report review, Stage 1B GPU host and data decisions); scientific lead (Stage 1B exception)
 target: first functioning OctreeNCA model run (Stage 1B CPU probe, then GPU checks)
 updated: 2026-11-30
-updated_by: Claude (Stage 1B probe recipe round 3; OpenBLAS mitigation merged on main; Anas to confirm)
+updated_by: Claude (D22 passed and P8 merged; Stage 1B CPU probe recipe accepted in final review; Anas to confirm)
 ---
 
 ## Where we are
@@ -30,11 +30,11 @@ with green post-merge CI. D19 P7 (deterministic patient-disjoint split tooling, 
 2026-11-30; its stratum parameters (D29) and allocation are provisional, and no real split exists.
 D33 (owner-reported, 30 Nov 2026) accepts the HD95 convention and penalizes empty predictions with a
 worst-case diagonal; its implementation merged on 2026-11-30 at `5adbac8`. The remaining HD95 rules
-(issue #15) are implemented separately; HD95 stays provisional until then. P8 (issue #19, run manifests and an optional A/B pairing check) merged on 2026-11-30 and closes the synthetic tranche.
+(issue #15) are implemented separately; HD95 stays provisional until then. P8 (issue #19, run manifests and an optional A/B pairing check; standalone runs need no pair) merged on 2026-11-30 and closes the synthetic tranche.
 The upstream OctreeNCA repository added an MIT license at commit `0131eeb`, whose only change on top
 of the Stage 0 commit is that file. D12 is resolved and D17 satisfied (PR #21, merged 2026-11-30 at `aa214ac`);
-upstream stays a separate pinned checkout. The phased Stage 1B plan was conditionally accepted; its CPU probe recipe is in review.
-Health is yellow because no model run exists yet, Stage 1A is blocked and the Stage 1B GPU phases still need permissions. The D32 amendment
+upstream stays a separate pinned checkout. The phased Stage 1B plan was conditionally accepted; its CPU probe recipe passed final review.
+Health is yellow because no model run exists yet, the Stage 1A report is pending and the Stage 1B GPU phases still need permissions. The D32 amendment
 (owner-reported, 28 Nov 2026) was merged on 2026-11-29 (PR #11; issue #8 closed): no separate data
 steward is needed, the owner holds the restricted data role and the scientific lead approves the
 audit and split. D32 does not authorize Stage 2. Stage 2 entry conditions are not yet verified: dataset rights, applicable institutional policy and practical access isolation (DATA_GOVERNANCE.md).
@@ -44,8 +44,8 @@ audit and split. D32 does not authorize Stage 2. Stage 2 entry conditions are no
 | Stage | State | Gate |
 | --- | --- | --- |
 | 0 Jetson inventory and toolchain proposal | done | Approved 2026-11-26 |
-| 1A Xavier environment | blocked: D21 and W2 done 2026-11-30; first D22 run failed (CPU OpenBLAS defect), mitigation merged, re-run pending | Review before 1B |
-| 1B Upstream reproduction | in preparation (CPU probe recipe in final review) | D12/D17 done; GPU host, compute caps, dataset authorization; reproduction tolerance or approved exception |
+| 1A Xavier environment | in progress: D21, W2 and D22 core environment done 2026-11-30 (OpenBLAS kernel override); report pending, D23 gated | Review before 1B |
+| 1B Upstream reproduction | in preparation (CPU probe recipe accepted; one synthetic CPU probe after merge) | D12/D17 done; GPU host, compute caps, dataset authorization; reproduction tolerance or approved exception |
 | 2 Data audit and patient-disjoint split | planned | Owner audit and split, approved by the scientific lead (D32) |
 | 3 GPU benchmark pilot | planned | Requires 1B and 2 |
 | 4 to 6 Arm screen, design freeze, learning curve | planned | Scientific review, separate HPC approval |
