@@ -80,7 +80,10 @@ allow_re+='|tests/([A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+\.(sh|py)'
 allow_re+='|env/xavier/[A-Za-z0-9._-]+\.(in|lock|json|py)'
 # D19 P1 (D19-R02): CPU dev dependency lock and the synthetic golden digests.
 allow_re+='|env/dev/requirements-dev\.(in|lock)'
-allow_re+='|tests/python/golden/p1_digests\.json)$'
+allow_re+='|tests/python/golden/p1_digests\.json'
+# D33 (issue #15, owner-approved): the isolated HD95 reference environment,
+# exactly these two files; nothing else under env/reference/.
+allow_re+='|env/reference/requirements-hd95-reference\.in|env/reference/requirements-hd95-reference\.lock)$'
 safe_name_re='^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$'
 # Images need a human publication approval recorded in this file, keyed by
 # the SHA-256 of the exact image content:

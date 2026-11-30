@@ -4,7 +4,10 @@ Standard library only: no NumPy and nothing imported from ``bowelnca``. It
 re-implements, from docs/EVALUATION_MAPPING_AND_METRICS.md, the 4x4 solve,
 voxel-centre coordinate mapping, trilinear interpolation, thresholding,
 argmax, nearest-neighbour labels, boundary voxels, directed distances, the
-linear 95th percentile, HD95 and Dice, one voxel at a time. Inputs are
+linear 95th percentile, HD95 and Dice, one voxel at a time. For D33 it adds
+the worst-case diagonal by brute-force enumeration of all 8 field-of-view
+corners (not the body-diagonal formula used by ``bowelnca.metrics``) and
+the median and quartiles of a list. Inputs are
 nested lists or flat dicts keyed by (i, j, k); keep them small.
 """
 
@@ -144,17 +147,34 @@ def directed_d95(src_pts, dst_pts):
     return percentile_linear(ds, 95)
 
 
+def worst_case_diagonal(shape, affine):
+    """Largest distance between any two of the 8 outer corners of the voxel-extent box."""
+    corners = []
+    for ci in (-0.5, shape[0] - 0.5):
+        for cj in (-0.5, shape[1] - 0.5):
+            for ck in (-0.5, shape[2] - 0.5):
+                corners.append(world(affine, (ci, cj, ck)))
+    return max(math.sqrt(sum((a[c] - b[c]) ** 2 for c in range(3))) for a in corners for b in corners)
+
+
 def hd95(pred, ref, shape, affine):
-    """(value, status) with value None when either mask is empty."""
+    """(value, status) under D33: empty prediction -> worst-case diagonal; empty reference -> None."""
     p_any = any(pred[v] for v in voxels(shape))
     r_any = any(ref[v] for v in voxels(shape))
-    if not p_any or not r_any:
-        if not p_any and not r_any:
-            return None, "not_computed_both_empty"
-        return None, "not_computed_empty_prediction" if not p_any else "not_computed_empty_reference"
+    if not r_any:
+        return None, "not_computed_both_empty" if not p_any else "not_computed_empty_reference"
+    if not p_any:
+        return worst_case_diagonal(shape, affine), "assigned_worst_case_empty_prediction"
     bp = [world(affine, v) for v in sorted(boundary(pred, shape))]
     br = [world(affine, v) for v in sorted(boundary(ref, shape))]
     return max(directed_d95(bp, br), directed_d95(br, bp)), "computed"
+
+
+def quartiles(values):
+    """(q1, median, q3) by the linear rule, or None for an empty list."""
+    if not values:
+        return None
+    return tuple(percentile_linear(values, q) for q in (25, 50, 75))
 
 
 def dice(pred, ref, shape):
