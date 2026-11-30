@@ -502,31 +502,9 @@ for k in openblas_coretype blas_not_initialized_before_check reference_f64_match
   grep -q "$k" "$smoke" || bad "smoke test lacks $k"
 done
 ok "smoke test checks the OpenBLAS override, CPU GEMM, GPU finiteness and writes strict JSON"
-# Numerical helpers (NumPy and stdlib only; the device run is the real validation).
-if python3 - "$smoke" <<'PY'
-import importlib.util, json, math, sys
-import numpy as np
-spec = importlib.util.spec_from_file_location("smoke", sys.argv[1]); m = importlib.util.module_from_spec(spec)
-sys.dont_write_bytecode = True; spec.loader.exec_module(m)
-a = m.numpy_input_f32(np); ref = m.reference_f64(np, a)
-assert all(x["ok"] for x in m.fsum_anchors(np, a, ref)), "fsum anchors"
-def good():
-    out = np.full(a.shape, np.nan, dtype=np.float32); np.matmul(a, a.T, out=out); return out
-def leaky():  # the observed defect: whole rows keep the buffer's previous (NaN) contents
-    out = good(); out[:56] = np.nan; return out
-def wrong():  # finite but incorrect
-    return good() * np.float32(1.01)
-ok = m.gemm_probe(np, "t", good, ref, m.F32_RTOL, m.F32_ATOL)
-assert all(r["nonfinite"] == 0 and r["allclose"] for r in ok) and len(ok) == 3, ok
-bad = m.gemm_probe(np, "t", leaky, ref, m.F32_RTOL, m.F32_ATOL)
-assert all(r["nonfinite"] == 56 * 1024 and not r["allclose"] and r["max_abs_error"] is None for r in bad), bad
-assert not any(r["allclose"] for r in m.gemm_probe(np, "t", wrong, ref, m.F32_RTOL, m.F32_ATOL))
-r64 = m.compare(np, ref.copy(), ref, m.F64_RTOL, m.F64_ATOL); assert r64["allclose"] and r64["max_abs_error"] == 0.0
-s = json.dumps(m.json_safe({"x": float("nan"), "y": [float("inf"), 1.5], "z": {"w": -float("inf")}}), allow_nan=False)
-assert json.loads(s) == {"x": "nan", "y": ["inf", 1.5], "z": {"w": "-inf"}}, s
-PY
-then ok "smoke helpers: fsum anchors, NaN-row defect and wrong results detected, strict JSON"
-else bad "smoke numerical helpers failed"; fi
+# Numerical helpers need NumPy; they are checked in tests/python/test_xavier_smoke_helpers.py
+# (hosted p1-synthetic jobs). This job stays dependency-free.
+[ -f "$repo_root/tests/python/test_xavier_smoke_helpers.py" ] && ok "smoke numerical helper tests present (run under pytest)" || bad "smoke numerical helper tests missing"
 
 # ============================= lock consistency ==================================
 grep -q "sha256:$real_hash" "$repo_root/env/xavier/requirements-xavier-core.lock" \
