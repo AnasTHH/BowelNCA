@@ -1,6 +1,8 @@
 # OctreeNCA reuse and publication license review
 
-**Status: UNRESOLVED. No license is granted by this file. Not legal advice.**
+**Status (30 Nov 2026): superseded by [`reports/license_review.md`](../reports/license_review.md).** Upstream added an MIT LICENSE in commit `0131eeb7282dd07651a59f336deaeddfbb1b53b7`, whose only change on top of the commit inspected below is that file. D12 is resolved for upstream-owned code at that pin and D17 is satisfied, effective when that record is accepted and merged (`DECISIONS.md`). The Stage 0 findings below are kept unchanged as history. Not legal advice.
+
+**Original status (25 Nov 2026): UNRESOLVED. No license is granted by this file.**
 Last updated: 25 Nov 2026 (Stage 0, issue #1, review round 1).
 **Internal licensing decision deadline (proposed; supported by Anas, pending Dr. Iyad): 16 December 2026** (see `DECISIONS.md` D17).
 **Inquiry status:** sent 25 Nov 2026, awaiting response.
