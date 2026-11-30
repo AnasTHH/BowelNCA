@@ -1,0 +1,163 @@
+name: stage1b-cpu-probe
+
+# The ONE authorized synthetic Stage 1B CPU probe (issue #20, D18), run only
+# after independent acceptance of the pins and recipe and the owner's merge,
+# by the repository owner triggering it manually from main (workflow_dispatch).
+# There is no automatic trigger.
+#
+# Isolation comes from existing supervisors, not from code in this repository:
+#   - a fresh, disposable, zero-charge GitHub-hosted runner VM (public
+#     repository, standard runner, CPU only); no repository secrets are
+#     referenced and the job token has read-only contents permission;
+#   - a transient systemd service for the probe itself: a dynamic
+#     unprivileged user, no network (PrivateNetwork), a minimal /dev with no
+#     GPU or other device nodes (PrivateDevices), home directories
+#     inaccessible, read-only system, private /tmp, 4 GiB memory with swap
+#     turned off on the VM, and a hard 1800 s limit including the kill grace;
+#   - GitHub's own run history as the one-shot marker, checked before
+#     anything executes: the job refuses on a re-run attempt, or if any
+#     earlier run of this workflow was not skipped. A refused, failed,
+#     cancelled or interrupted run therefore cannot be retried without new
+#     authorization.
+
+on:
+  workflow_dispatch:
+    inputs:
+      accepted_head:
+        description: 'Full SHA of the PR head the reviewer accepted'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read     # only to read this workflow's own run history (one-shot guard)
+
+concurrency:
+  group: stage1b-cpu-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      HEAD_SHA: ${{ github.sha }}
+      ACCEPTED_HEAD: ${{ inputs.accepted_head }}
+      RUN_ATTEMPT: ${{ github.run_attempt }}
+      PROBE_ROOT: /srv/octprobe
+      UPSTREAM_COMMIT: 0131eeb7282dd07651a59f336deaeddfbb1b53b7
+    steps:
+      - name: One-shot guard (first non-skipped run, attempt 1)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$RUN_ATTEMPT" != 1 ]; then
+            echo "REFUSED: re-run attempt $RUN_ATTEMPT; no retry without new authorization"; exit 1
+          fi
+          prior="$(gh api --paginate "repos/$REPO/actions/workflows/stage1b-cpu-probe.yml/runs?per_page=100" \
+            --jq ".workflow_runs[] | select(.id != $RUN_ID and .conclusion != \"skipped\") | .id" | wc -l)"
+          if [ "$prior" != 0 ]; then
+            echo "REFUSED: $prior earlier run(s) of this workflow exist; no retry without new authorization"; exit 1
+          fi
+          echo "one-shot guard passed: no earlier non-skipped run, attempt 1"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0, pinned commit
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0, pinned commit
+        with:
+          python-version: '3.11'
+
+      - name: Setup (network on) - reviewed files, pinned upstream, hash-locked venv
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$HEAD_SHA" ]
+          # The merged files the probe uses must be byte-identical to the accepted PR head.
+          [[ "$ACCEPTED_HEAD" =~ ^[0-9a-f]{40}$ ]] || { echo "REFUSED: accepted_head must be a full SHA"; exit 1; }
+          git fetch --quiet --depth=1 --no-tags https://github.com/${{ github.repository }}.git "$ACCEPTED_HEAD"
+          [ "$(git rev-parse FETCH_HEAD)" = "$ACCEPTED_HEAD" ]
+          git diff --quiet FETCH_HEAD HEAD -- tests/reference/octreenca_1b_cpu_probe.py \
+            env/reference/requirements-octreenca-1b.lock .github/workflows/stage1b-cpu-probe.yml \
+            || { echo "REFUSED: probe files on main differ from the accepted head"; exit 1; }
+          echo "probe files on main $HEAD_SHA match accepted head $ACCEPTED_HEAD"
+          sudo install -d -m 0755 "$PROBE_ROOT" "$PROBE_ROOT/bowelnca"
+          git archive --format=tar HEAD tests/reference/octreenca_1b_cpu_probe.py \
+            env/reference/requirements-octreenca-1b.lock | sudo tar -x -C "$PROBE_ROOT/bowelnca"
+          sudo git clone --quiet --no-checkout https://github.com/MECLabTUDA/OctreeNCA.git "$PROBE_ROOT/octreenca"
+          sudo git -C "$PROBE_ROOT/octreenca" -c advice.detachedHead=false checkout --quiet --detach "$UPSTREAM_COMMIT"
+          [ "$(sudo git -C "$PROBE_ROOT/octreenca" rev-parse HEAD)" = "$UPSTREAM_COMMIT" ]
+          sudo "$(command -v python3.11)" -I -m venv "$PROBE_ROOT/venv"
+          sudo env PIP_CONFIG_FILE=/dev/null "$PROBE_ROOT/venv/bin/python" -I -m pip install \
+            --isolated --no-cache-dir --disable-pip-version-check --no-input \
+            --index-url https://pypi.org/simple --require-hashes --no-deps --only-binary=:all: \
+            -r "$PROBE_ROOT/bowelnca/env/reference/requirements-octreenca-1b.lock"
+          sudo env PIP_CONFIG_FILE=/dev/null "$PROBE_ROOT/venv/bin/python" -I -m pip check --isolated
+          sudo chown -R root:root "$PROBE_ROOT"
+          sudo chmod -R a+rX,go-w "$PROBE_ROOT"
+
+      - name: Environment preflight (sanitized)
+        run: |
+          set -euo pipefail
+          sudo swapoff -a
+          swap_kb="$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)"
+          [ "$swap_kb" = 0 ] || { echo "REFUSED: swap still present"; exit 1; }
+          [ "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs ] || { echo "REFUSED: cgroup v2 required"; exit 1; }
+          grep -qw memory /sys/fs/cgroup/cgroup.controllers || { echo "REFUSED: no memory controller"; exit 1; }
+          echo "kernel=$(uname -r) machine=$(uname -m) cpus=$(nproc)"
+          echo "mem_total_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo) swap_total_kb=$swap_kb"
+          echo "systemd=$(systemctl --version | head -n 1)"
+          echo "host_gpu_nodes=$(find /dev -maxdepth 2 \( -name 'nvidia*' -o -name 'kfd' -o -name 'renderD*' -o -name 'dxg' \) 2>/dev/null | wc -l) (the probe gets PrivateDevices regardless)"
+          echo "python=$(sudo env -i "$PROBE_ROOT/venv/bin/python" -I -c 'import platform; print(platform.python_version())')"
+          echo "repository_secrets_referenced=0 token_contents=read persisted_credentials=no"
+
+      - name: Run the probe once under systemd
+        run: |
+          set -uo pipefail
+          start="$(date +%s)"
+          sudo systemd-run --wait --unit=octprobe-1b --service-type=exec \
+            -p DynamicUser=yes -p StateDirectory=octprobe \
+            -p PrivateNetwork=yes -p PrivateDevices=yes -p PrivateTmp=yes \
+            -p ProtectHome=yes -p ProtectSystem=strict -p NoNewPrivileges=yes \
+            -p MemoryMax=4G -p MemorySwapMax=0 \
+            -p RuntimeMaxSec=1770 -p TimeoutStopSec=30 -p KillMode=control-group \
+            -p StandardInput=null -p WorkingDirectory=/var/lib/octprobe \
+            -p Environment=HOME=/var/lib/octprobe -p Environment=PATH=/usr/bin:/bin \
+            -p Environment=LC_ALL=C.UTF-8 -p Environment=CUDA_VISIBLE_DEVICES= \
+            -p Environment=OMP_NUM_THREADS=4 -p Environment=MKL_NUM_THREADS=4 \
+            "$PROBE_ROOT/venv/bin/python" -I "$PROBE_ROOT/bowelnca/tests/reference/octreenca_1b_cpu_probe.py" \
+            --upstream "$PROBE_ROOT/octreenca" --out /var/lib/octprobe/evidence.json \
+            --diag /var/lib/octprobe/diag-private.txt --bowelnca-commit "$HEAD_SHA" \
+            2> supervisor.txt
+          rc=$?
+          end="$(date +%s)"
+          result="$(sed -n 's/^Finished with result: //p' supervisor.txt | tail -n 1)"
+          case "$result" in
+            success|exit-code) termination=exited ;;
+            timeout) termination=timeout ;;
+            oom-kill) termination=memory-limit ;;
+            "") termination=unknown ;;
+            *) termination="$result" ;;
+          esac
+          state="$(systemctl show octprobe-1b -p ActiveState --value 2>/dev/null || true)"
+          if [ "$state" = active ] || [ "$state" = deactivating ] || [ -d /sys/fs/cgroup/system.slice/octprobe-1b.service ]; then
+            echo "probe processes still present; stopping"; sudo systemctl kill -s KILL octprobe-1b || true
+            termination="not-terminated"
+          fi
+          sudo systemctl reset-failed octprobe-1b 2>/dev/null || true
+          grep -E '^(Finished with result|Main processes terminated|Service runtime|Memory peak):' supervisor.txt || true
+          echo "systemd_run_exit=$rc termination=$termination wall_seconds=$((end - start))"
+          sudo /usr/bin/python3 -I tests/reference/octreenca_1b_cpu_probe.py verify \
+            --evidence /var/lib/private/octprobe/evidence.json --exit-status "$rc" \
+            --termination "$termination" --wall-seconds "$((end - start))" | tee verify.json
+          final="$(/usr/bin/python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["final_outcome"])' verify.json)"
+          echo "FINAL OUTCOME: $final"
+          [ "$final" != FAIL ]

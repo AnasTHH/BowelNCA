@@ -1,0 +1,22 @@
+# Stage 1B CPU probe reference environment (issue #20, D18). NOT a runtime,
+# dev or CI dependency: used only to run tests/reference/octreenca_1b_cpu_probe.py
+# by hand in one isolated, ephemeral, CPU-only environment, against a separate
+# checkout of upstream OctreeNCA pinned at 0131eeb7282dd07651a59f336deaeddfbb1b53b7.
+#
+# CPU variant only: CPython 3.11 on Linux x86_64. A CUDA build for the GPU
+# phases is a different platform-specific lock and needs its own review.
+#
+# Minimal closure: only what the OctreeNCA model class and its Dice+BCE loss
+# path import at runtime. Visualisation, ViTCA, logging and baseline-model
+# packages are replaced by fail-loudly import stubs inside the probe harness
+# (upstream files are not modified). torch, scipy and numpy reuse the D33
+# reviewed pins; torch comes from the official PyTorch CPU index by exact URL
+# and SHA-256, every other package from PyPI. Lock with:
+#   uv pip compile --python-version 3.11 --python-platform x86_64-manylinux_2_28 \
+#     --generate-hashes --exclude-newer 2026-11-01T00:00:00Z --no-header \
+#     --index-url https://pypi.org/simple \
+#     env/reference/requirements-octreenca-1b.in -o env/reference/requirements-octreenca-1b.lock
+numpy==1.24.4
+scipy==1.15.3
+einops==0.8.1
+torch @ https://download.pytorch.org/whl/cpu/torch-2.14.1%2Bcpu-cp311-cp311-manylinux_2_28_x86_64.whl#sha256=5e38154c8896d426a5df58bf2276b603e82184dfae4f54d77dbb212f36e34f37

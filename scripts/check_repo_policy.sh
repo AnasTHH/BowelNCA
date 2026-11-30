@@ -83,7 +83,10 @@ allow_re+='|env/dev/requirements-dev\.(in|lock)'
 allow_re+='|tests/python/golden/p1_digests\.json'
 # D33 (issue #15, owner-approved): the isolated HD95 reference environment,
 # exactly these two files; nothing else under env/reference/.
-allow_re+='|env/reference/requirements-hd95-reference\.in|env/reference/requirements-hd95-reference\.lock)$'
+allow_re+='|env/reference/requirements-hd95-reference\.in|env/reference/requirements-hd95-reference\.lock'
+# Stage 1B CPU probe (issue #20, owner-approved 30 Nov 2026): the isolated
+# OctreeNCA reference environment, exactly these two files.
+allow_re+='|env/reference/requirements-octreenca-1b\.in|env/reference/requirements-octreenca-1b\.lock)$'
 safe_name_re='^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$'
 # Images need a human publication approval recorded in this file, keyed by
 # the SHA-256 of the exact image content:
