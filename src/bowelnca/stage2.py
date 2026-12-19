@@ -9,7 +9,10 @@ Issue #29. Standard library only. Three pieces:
    reconciliation names that exact quantity), incomplete identity evidence,
    unreconciled duplicate groups or candidates, and cases whose geometry or
    image-label alignment is not verified. It never infers a patient, never
-   chooses a canonical scan and never forces a count.
+   chooses a canonical scan and never forces a count. Two approved-amendment
+   inputs exist: merging named decoded-equal sets into duplicate groups (the
+   merged counts must then equal the report) and the ``unique_image`` patient
+   rule (only when the audit carries no identity evidence at all).
 2. ``build_transfer_manifest(split, audit_bytes, reconciliation, ...)``
    first re-derives the split from the trusted audit and reconciliation (all
    builder gates, so a blocked audit is refused on every entry point) and
@@ -48,7 +51,7 @@ import types
 
 from bowelnca import splits as _splits
 
-STAGE2_VERSION = "bowelnca.stage2/1.0.0"
+STAGE2_VERSION = "bowelnca.stage2/1.1.0"
 TRANSFER_SCHEMA_VERSION = "bowelnca.transfer-manifest/1"
 DATASET_AUDIT_SCHEMA = _splits.SOURCE_DATASET_AUDIT_SCHEMA
 TRANSFER_PARTITION = "development50"
@@ -68,6 +71,12 @@ TRANSFER_NOTES = types.MappingProxyType({
 #: Reported quantities from the dataset audit that the reconciliation may except.
 REPORTED_QUANTITIES = ("image_label_pairs", "duplicate_image_groups", "excluded_files",
                        "unique_images")
+#: How patient IDs are obtained (see ``Reconciliation.patient_rule``).
+PATIENT_RULES = ("audit_evidence", "unique_image")
+#: Prefix of patient IDs under the ``unique_image`` rule (one ID per unique image).
+UNIQUE_IMAGE_PATIENT_PREFIX = "img-"
+#: Geometry tolerance for merged candidates, equal to the audit's grid tolerance.
+GEOMETRY_ATOL_MM = 1e-4
 AXIS_INDEX = types.MappingProxyType({"R": 0, "A": 1, "S": 2})
 MAX_AUDIT_BYTES = 256 * 1024 * 1024
 MAX_TRANSFER_BYTES = 4 * 1024 * 1024
@@ -161,7 +170,15 @@ class Reconciliation:
     ``accepted_count_exceptions``: reported quantities whose comparison is
     not established or differs and that the reconciliation accepts.
     ``distinct_candidates``: each decoded-equal set and near-duplicate pair
-    in the audit, acknowledged as distinct scans (merging them is an amendment).
+    in the audit, acknowledged as distinct scans.
+    ``merged_candidates``: decoded-equal sets (never near-duplicate pairs) that
+    an approved amendment treats as copies of one image. Every audit candidate
+    is in exactly one of ``distinct_candidates`` and ``merged_candidates``.
+    ``patient_rule``: ``"audit_evidence"`` (patients come from the audit's
+    identity evidence) or ``"unique_image"`` (an approved amendment: with no
+    identity evidence at all, each unique image counts as one patient).
+    ``amendment_reference``: identifier of the private approval record;
+    required exactly when ``merged_candidates`` or ``"unique_image"`` is used.
     """
 
     reference: str
@@ -171,6 +188,9 @@ class Reconciliation:
     in_plane_axes: str
     accepted_count_exceptions: tuple = ()
     distinct_candidates: tuple = ()
+    merged_candidates: tuple = ()
+    patient_rule: str = "audit_evidence"
+    amendment_reference: object = None
 
     def __post_init__(self):
         for f in ("reference", "dataset_version"):
@@ -204,6 +224,26 @@ class Reconciliation:
         if len(set(cands)) != len(cands):
             raise ReconciliationError("distinct_candidates repeats a set")
         object.__setattr__(self, "distinct_candidates", tuple(cands))
+        merged = []
+        for c in self.merged_candidates:
+            fs = frozenset(c)
+            if len(fs) < 2 or any(type(x) is not str or not _ID_RE.match(x) for x in fs):
+                raise ReconciliationError("each merged candidate must name two or more case IDs")
+            merged.append(fs)
+        if len(set(merged)) != len(merged):
+            raise ReconciliationError("merged_candidates repeats a set")
+        if set(merged) & set(cands):
+            raise ReconciliationError("a candidate cannot be both distinct and merged")
+        object.__setattr__(self, "merged_candidates", tuple(merged))
+        if self.patient_rule not in PATIENT_RULES:
+            raise ReconciliationError("patient_rule must be one of %s" % list(PATIENT_RULES))
+        amended = bool(merged) or self.patient_rule != "audit_evidence"
+        ref = self.amendment_reference
+        if amended and (type(ref) is not str or not _ID_RE.match(ref)):
+            raise ReconciliationError("merged candidates or the unique_image rule need an "
+                                      "amendment_reference identifier")
+        if not amended and ref is not None:
+            raise ReconciliationError("amendment_reference given without an amendment")
 
 
 def _refuse(what):
@@ -263,10 +303,15 @@ def _check_audit_gates(audit, allow_synthetic_audit):
         _refuse("the dataset audit has fatal findings")
 
 
-def _check_counts(audit, rec):
+def _check_counts(audit, rec, reconciled=frozenset()):
+    """``reconciled``: quantities re-derived after an approved merge and found
+    equal to the report; they count as matching."""
     matches = audit.get("counts_match_report")
     if type(matches) is not dict or set(matches) != set(REPORTED_QUANTITIES):
         _refuse("the dataset audit has no report comparison")
+    matches = dict(matches)
+    for k in reconciled:
+        matches[k] = True
     for k in REPORTED_QUANTITIES:
         if matches[k] is True:
             if k in rec.accepted_count_exceptions:
@@ -277,11 +322,121 @@ def _check_counts(audit, rec):
 
 
 def _check_candidates(audit, rec):
-    found = [frozenset(d["cases"]) for d in audit.get("decoded_equal_candidates", ())]
-    found += [frozenset(d["cases"]) for d in audit.get("near_duplicates", ())]
-    if set(found) != set(rec.distinct_candidates):
-        _refuse("every decoded-equal and near-duplicate candidate must be acknowledged, and "
-                "nothing else (merging candidates is an amendment)")
+    decoded = {frozenset(d["cases"]) for d in audit.get("decoded_equal_candidates", ())}
+    near = {frozenset(d["cases"]) for d in audit.get("near_duplicates", ())}
+    if not set(rec.merged_candidates) <= decoded:
+        _refuse("only the audit's decoded-equal sets can be merged (never near-duplicate pairs)")
+    if decoded | near != set(rec.distinct_candidates) | set(rec.merged_candidates):
+        _refuse("every decoded-equal and near-duplicate candidate must be acknowledged as "
+                "distinct or merged, and nothing else")
+
+
+def _grid(facts):
+    if type(facts) is not dict or facts.get("geometry_verified_mm") is not True:
+        _refuse("a merged candidate's image geometry is not verified in mm")
+    shape = facts.get("canonical_shape")
+    try:
+        aff = [[float.fromhex(v) for v in row] for row in facts["canonical_affine_native_units"]]
+        if len(aff) != 4 or any(len(r) != 4 or not all(math.isfinite(v) for v in r) for r in aff):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, OverflowError):
+        _refuse("a merged candidate's canonical affine is malformed")
+    if type(shape) is not list or len(shape) != 3 or any(type(n) is not int for n in shape):
+        _refuse("a merged candidate has no canonical shape")
+    return shape, aff
+
+
+def _same_grid(fa, fb):
+    sa, aa = _grid(fa)
+    sb, ab = _grid(fb)
+    return sa == sb and all(abs(x - y) <= GEOMETRY_ATOL_MM
+                            for ra, rb in zip(aa, ab) for x, y in zip(ra, rb))
+
+
+def _numeric_id(case):
+    n = case.get("numeric_id")
+    return n if type(n) is int else None
+
+
+def duplicate_units(audit, merged_candidates=()):
+    """Duplicate groups after merging approved decoded-equal sets.
+
+    Exact audit groups keep their ID unless merged. A merged unit is the union
+    of its decoded-equal set(s) and any exact group sharing a member; merged
+    units get IDs ``mrg001``... in order of their lowest member. Every member
+    of a merged unit must lie on the same verified canonical grid. Returns a
+    list of ``{"group_id", "members", "candidate_canonical"}`` with members
+    sorted and the candidate the lowest numeric case ID (``None`` when IDs
+    are not distinct integers). Reads only the audit record.
+    """
+    cases = {c["case_id"]: c for c in audit.get("cases", ())}
+    exact = [(g["group_id"], frozenset(g["members"])) for g in audit.get("duplicate_groups", ())]
+    pending = [frozenset(m) for m in merged_candidates]
+    for m in pending:
+        if not m <= set(cases):
+            _refuse("a merged candidate names a case that is not in the audit")
+    # Merge overlapping sets, then absorb every exact group they touch;
+    # repeat until stable so an exact group can bridge two merged sets.
+    units = [set(m) for m in pending]
+    kept = list(exact)
+    while True:
+        units = _coalesce(units)
+        touching = [(gid, ms) for gid, ms in kept if any(u & ms for u in units)]
+        if not touching:
+            break
+        for gid, ms in touching:
+            units.append(set(ms))
+        kept = [(gid, ms) for gid, ms in kept if (gid, ms) not in touching]
+    kept = [(gid, sorted(ms, key=_sort_key(cases))) for gid, ms in kept]
+    key = _sort_key(cases)
+    merged = sorted((sorted(u, key=key) for u in units), key=lambda ms: key(ms[0]))
+    out = [{"group_id": gid, "members": ms} for gid, ms in kept]
+    for k, ms in enumerate(merged):
+        first = cases[ms[0]].get("image")
+        for other in ms[1:]:
+            if not _same_grid(first, cases[other].get("image")):
+                _refuse("merged candidate members are not on the same canonical grid")
+        out.append({"group_id": "mrg%03d" % (k + 1), "members": ms})
+    for g in out:
+        nums = [_numeric_id(cases[m]) for m in g["members"]]
+        g["candidate_canonical"] = (g["members"][nums.index(min(nums))]
+                                    if None not in nums and len(set(nums)) == len(nums) else None)
+    return out
+
+
+def _coalesce(sets):
+    out = []
+    for s in sets:
+        s = set(s)
+        rest = []
+        for o in out:
+            if o & s:
+                s |= o
+            else:
+                rest.append(o)
+        out = rest + [s]
+    return out
+
+
+def _sort_key(cases):
+    def key(cid):
+        n = _numeric_id(cases[cid])
+        return (0, n, cid) if n is not None else (1, 0, cid)
+    return key
+
+
+def _check_merged_counts(audit, units):
+    reported = audit.get("reported_counts")
+    if type(reported) is not dict:
+        _refuse("the dataset audit has no reported counts to check the merge against")
+    n_images = sum(1 for c in audit.get("cases", ()) if (c.get("image") or {}).get("opened_ok") is True)
+    excluded = sum(len(u["members"]) - 1 for u in units)
+    derived = {"duplicate_image_groups": len(units), "excluded_files": excluded,
+               "unique_images": n_images - excluded}
+    for k, v in derived.items():
+        if reported.get(k) != v:
+            _refuse("after merging, %s is %d but the report says %s" % (k, v, reported.get(k)))
+    return set(derived)
 
 
 def build_real_split(audit_bytes, reconciliation, policy=None, allow_synthetic_audit=False):
@@ -295,24 +450,34 @@ def build_real_split(audit_bytes, reconciliation, policy=None, allow_synthetic_a
     audit = parse_dataset_audit(audit_bytes)
     _check_audit_gates(audit, allow_synthetic_audit)
     rec = reconciliation
-    _check_counts(audit, rec)
     _check_candidates(audit, rec)
+    for g in audit.get("duplicate_groups", ()):
+        if g.get("classification") != "exact":
+            _refuse("duplicate group %s is not an exact duplicate; resolving it is an amendment"
+                    % g["group_id"])
+    if rec.merged_candidates:
+        groups = duplicate_units(audit, rec.merged_candidates)
+        _check_counts(audit, rec, _check_merged_counts(audit, groups))
+    else:
+        groups = audit.get("duplicate_groups", ())
+        _check_counts(audit, rec)
     ident = audit.get("identity") or {}
-    if ident.get("status") != "complete":
-        _refuse("patient identity evidence is not complete; no patient is inferred")
-    if any(g.get("status") != "same_patient" for g in ident.get("group_status", ())):
-        _refuse("a duplicate group has conflicting or unknown patient evidence")
+    if rec.patient_rule == "unique_image":
+        if ident.get("status") != "unknown" or ident.get("cases_with_patient", 0) != 0 \
+                or any(type(c.get("patient_id")) is str for c in audit.get("cases", ())):
+            _refuse("the unique_image rule applies only when the audit has no identity evidence")
+    else:
+        if ident.get("status") != "complete":
+            _refuse("patient identity evidence is not complete; no patient is inferred")
+        if any(g.get("status") != "same_patient" for g in ident.get("group_status", ())):
+            _refuse("a duplicate group has conflicting or unknown patient evidence")
 
     cases = {c["case_id"]: c for c in audit.get("cases", ())}
-    groups = audit.get("duplicate_groups", ())
     if set(rec.canonical_of_group) != {g["group_id"] for g in groups}:
         _refuse("canonical_of_group must name exactly the audit's duplicate groups")
     alias_of = {}
     group_of = {}
     for g in groups:
-        if g.get("classification") != "exact":
-            _refuse("duplicate group %s is not an exact duplicate; resolving it is an amendment"
-                    % g["group_id"])
         choice = rec.canonical_of_group[g["group_id"]]
         if choice not in g["members"]:
             _refuse("the choice for group %s is not a member" % g["group_id"])
@@ -333,7 +498,12 @@ def build_real_split(audit_bytes, reconciliation, policy=None, allow_synthetic_a
         al = lab.get("alignment") or {}
         if al.get("verified") is not True or al.get("canonical_grid_equal") is not True:
             _refuse("case %s has no verified image-label alignment" % cid)
-        patient = c.get("patient_id")
+        if rec.patient_rule == "unique_image":
+            patient = UNIQUE_IMAGE_PATIENT_PREFIX + alias_of.get(cid, cid)
+            if not _ID_RE.match(patient):
+                _refuse("case %s is too long for a unique-image patient ID" % cid)
+        else:
+            patient = c.get("patient_id")
         if type(patient) is not str:
             _refuse("case %s has no patient evidence" % cid)
         records.append(_splits.CaseRecord(

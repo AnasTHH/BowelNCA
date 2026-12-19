@@ -3,19 +3,18 @@ project: BowelNCA
 summary: Feature-augmented OctreeNCA for jejunum-ileum MRI segmentation (research, not clinical software).
 state: active
 health: yellow
-phase: Stage 1A report merged (awaiting scientific acknowledgment); Stage 1B (CPU probe passed, synthetic GPU validation proposed)
-focus: Stage 1B synthetic GPU validation recipe (issue #20); Stage 2 audit and split preparation; shortest path to the image-only bowel baseline; D33 final HD95 rules (issue #15).
+phase: Stage 2 split approved (D34); first image-only Arm A run on real development data next
+focus: First Arm A (image-only OctreeNCA) results on the 50 development cases on the Xavier, ahead of everything else (scientific lead's direction, 17 Dec 2026).
 next:
-  - Stage 1B: review the synthetic GPU validation recipe and cu126 lock (issue #20); confirm a GPU host (institutional first, USD 5 cloud fallback) and one-session authorization
-  - Stage 1A: Dr. Iyad's acknowledgment of the merged Stage 1A report (`reports/stage_1a.md`; issue #7 stays open); D23 deferred
-  - Final D33 HD95 rules (issue #15); confirm the provisional D29 strata
+  - Build the approved split privately with the D34 amendment inputs (this PR) and send it to the scientific lead for the record
+  - Close the device items the scientific lead listed, then transfer the development cases to the Xavier
+  - Minimal preprocessing and the first Arm A run on the Xavier GPU, measuring memory and speed
 blockers:
-  - Before any real-data access: reassess the research account's extra hardware groups (accepted for the bounded D22 test only)
-  - Stage 1B GPU phases need a confirmed GPU host, compute caps and dataset authorization (D18); the scientific lead decides the reproduction tolerance and any feasibility-first exception
-waiting_on: Anas (GPU host and compute authorization, data decisions); scientific lead (Stage 1A acknowledgment; prostate reproduction tolerance or exception)
-target: image-only OctreeNCA bowel baseline (synthetic GPU validation next)
-updated: 2026-11-30
-updated_by: Claude (Stage 1B GPU validation recipe prepared, not executed; Anas to confirm)
+  - Real data goes onto the Xavier only after the listed device items are closed and the transfer is verified against the private manifest
+waiting_on: Anas (private split build, device items, transfer)
+target: first image-only OctreeNCA bowel result on real development data
+updated: 2026-12-17
+updated_by: Claude (D34 recorded; split builder accepts the approved amendment inputs)
 ---
 
 ## Where we are
@@ -40,6 +39,8 @@ Health is yellow because the Stage 1A report awaits scientific acknowledgment an
 steward is needed, the owner holds the restricted data role and the scientific lead approves the
 audit and split. D32 does not authorize Stage 2. Stage 2 entry conditions are not yet verified: dataset rights, applicable institutional policy and practical access isolation (DATA_GOVERNANCE.md).
 
+On 2026-12-17 the scientific lead approved the Stage 2 reconciliation and the split (D34) and set first Arm A results on real development data as the top priority. Older lines above are history.
+
 ## Roadmap
 
 | Stage | State | Gate |
@@ -47,7 +48,7 @@ audit and split. D32 does not authorize Stage 2. Stage 2 entry conditions are no
 | 0 Jetson inventory and toolchain proposal | done | Approved 2026-11-26 |
 | 1A Xavier environment | report merged 2026-11-30 (PR #27): D21, W2 and D22 core environment done (OpenBLAS kernel override); issue #7 open pending Dr. Iyad's acknowledgment; D23 deferred; hardware-group review before real data | Review before 1B |
 | 1B Upstream reproduction | in progress: synthetic CPU probe PASS 2026-11-30; synthetic GPU validation recipe in review | D12/D17 done; GPU host, compute caps, dataset authorization; reproduction tolerance or approved exception |
-| 2 Data audit and patient-disjoint split | preparing (issue #29): synthetic audit tooling (S2-1) merged 2026-11-30 (PR #31); synthetic split and transfer-manifest tooling (S2-2) in review; no data acquired | S2-0 stop conditions; patient-identity source; owner audit and split, approved by the scientific lead (D32) |
+| 2 Data audit and patient-disjoint split | audit done 2026-12-17 (private; counts match the published 114 pairs, 11 groups, 12 excluded, 102 unique); reconciliation and split approved (D34); private split build next (issue #29) | Private split build and transfer verification |
 | 3 GPU benchmark pilot | planned | Requires 1B and 2 |
 | 4 to 6 Arm screen, design freeze, learning curve | planned | Scientific review, separate HPC approval |
 
