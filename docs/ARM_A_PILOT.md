@@ -1,0 +1,44 @@
+# Arm A pilot on the Xavier (image-only OctreeNCA, feasibility first)
+
+Scientific lead's direction of 17 Dec 2026: the first Arm A results on real development data come before
+everything else. Choices covered by plan v1.2 or by upstream or standard-tool defaults are made here and
+recorded, not asked. This page lists them. Real results, case identifiers and digests stay private (D31);
+only aggregate figures go into a report.
+
+## Code
+
+| File | Role |
+|---|---|
+| `src/bowelnca/preprocess.py` | Plan section 4 steps 1 to 7 (NumPy, SciPy; SimpleITK for N4) |
+| `src/bowelnca/arm_a.py` | Upstream model loading on Python 3.8, hierarchy, plan augmentation, EMA |
+| `scripts/arm_a/run_arm_a.py` | Runner on the Xavier: `shape`, `preprocess`, `probe`, `train`, `evaluate` |
+| `tests/python/test_preprocess.py`, `tests/python/test_arm_a.py` | Synthetic tests |
+
+The upstream OctreeNCA checkout stays separate, pinned at `0131eeb` (MIT, D12/D17). Nothing is copied or patched.
+
+## Decisions taken under the direction (noted for the report)
+
+| Topic | Choice | Basis |
+|---|---|---|
+| Python 3.8 compatibility | Upstream `src.*` modules are compiled with postponed annotations by an import hook restricted to the checkout. Matplotlib, torchio, torchvision, PIL and requests are fail-loudly stubs, as in the accepted CPU probe | Upstream uses 3.9+ annotations; the Xavier runs JetPack's Python 3.8. No upstream change |
+| Orientation and plane | Canonical RAS (`nibabel.as_closest_canonical`). The thick axis is the axis with the largest spacing; the other two are in-plane. Arrays are stored (in-plane, in-plane, thick) | Plan 4.2, 5.4 |
+| Resampling | In-plane 1.25 mm, through-plane kept. Image linear, label nearest. The grid starts at the original first voxel centre | Plan 4.3 |
+| N4 | SimpleITK N4 with an Otsu mask, shrink 4, 4 x 50 iterations, convergence 1e-6, 200 Otsu bins | Plan 4.4 (settings fixed here) |
+| Body mask | Otsu threshold, largest 3D component, holes filled per slice | Plan 4.4 |
+| Intensity | Clip to body 1st and 99th percentiles, scale to [0, 1]; uniform body refused | Plan 4.5 |
+| Model grid | Crop to the body box, centre-pad to one fixed shape: the largest body extent over the 50 development cases, rounded up to 16 in-plane and 4 through-plane. A body larger than the shape is refused, never cut | Plan 4.6 |
+| Target | Source label 3 only, binary | D01 |
+| Model | Upstream `train_prostate2.py`: `OctreeNCA3DPatch2`, `BasicNCA3DFast`, 5 levels, steps 10/10/10/10/20, in-plane halving at every level, z halving twice, 16 channels, hidden 64, fire rate 0.5, no normalization, separate models per level, training patches 80 x 80 x 6 at the two finest levels | Upstream default |
+| Loss and optimizer | Dice + BCE, 1:1; Adam 1.6e-3, betas (0.9, 0.99); exponential LR 0.9999^8 per epoch; EMA 0.99 per epoch; batch 3 | Upstream nca trainer defaults |
+| Augmentation | One per whole volume and epoch: in-plane rotation within ±10°, scale 0.9 to 1.1 around the centre, never through the thick axis, no flips; gamma 0.8 to 1.25 and Gaussian noise (SD 0.02) each with probability 0.5; a draw that loses more than 5 % of the target is redrawn | Plan 5.4 (gamma, noise and redraw limits fixed here) |
+| Padding | Padded voxels are image 0, label 0. Upstream losses have no mask, so padding counts as background in the loss (recorded limitation) | Plan 4.6 |
+| Design | Train on `train20`, evaluate on Selection30 (`validation10` plus the 20 `train40` cases not in `train20`), seed 42 | Plan 6.1 |
+| Epochs | Upstream 2000, reduced only if the measured speed does not fit a 20-hour wall clock (below the 24-hour limit, `CLAUDE.md` rule 12). The probe measures seconds per step and peak GPU memory first; if memory does not fit, batch 1, then smaller patches | Upstream default; scientific lead's direction |
+| Evaluation | EMA weights; sigmoid probability on the model grid, zero on padding, mapped linearly to the original acquisition grid and thresholded at 0.5 (`>`) there (D28, `bowelnca.inverse`); voxels outside the model grid are background. Dice and HD95 with `bowelnca.metrics` (D33); mean Dice with a 2000-resample case bootstrap 95 % interval | D28, D33, plan 6.1 and 7.3 |
+| Run record | `run.json` per run with commits, partition and split-manifest digests, seed, environment, configuration, steps, memory and wall clock (`CLAUDE.md` rule 10). Binding to the P8 run manifest needs the split manifest, which stays off the Xavier; recorded as a follow-up | Rule 10, D31 |
+
+## Not done in the pilot (follow-ups)
+
+- QC overlays for every development scan for the scientific lead (plan 4.9) are produced alongside, not as a gate before this pilot, under the 17 Dec direction.
+- Padded-voxel loss masking.
+- P8 run-manifest records.

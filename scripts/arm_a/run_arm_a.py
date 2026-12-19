@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""Arm A pilot runner for the Xavier (research account, Python 3.8, sci venv).
+
+Subcommands, run in this order (each writes only under --work, never into Git):
+
+  shape       body extents of the development cases -> model shape (aggregate output)
+  preprocess  plan section 4 for every development case -> <work>/derived/<case>.npz
+  probe       a few training steps: seconds per step and peak GPU memory
+  train       train on a partition (default train20) for --epochs, checkpoint + resume
+  evaluate    predict a partition (default selection30), map to the original grid (D28),
+              Dice and HD95 with the single evaluator (bowelnca.metrics)
+
+Stdout carries only aggregate lines (counts, shapes, timings, summary
+statistics). Per-case results, which name case IDs, go to private files under
+--work. Nothing here touches test data: the partition file lists development
+cases only, and the data directory holds only the 50 transferred cases.
+"""
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import platform
+import random
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "src"))
+
+import numpy as np  # noqa: E402
+
+from bowelnca import arm_a as AA  # noqa: E402
+from bowelnca import preprocess as PP  # noqa: E402
+
+SEED = 42
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def git_head(path):
+    try:
+        return subprocess.check_output(["git", "-C", path, "rev-parse", "HEAD"], text=True).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def git_clean(path):
+    try:
+        return subprocess.check_output(["git", "-C", path, "status", "--porcelain"], text=True).strip() == ""
+    except (OSError, subprocess.CalledProcessError):
+        return False
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def write_private_json(path, obj):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(obj, f, indent=1, sort_keys=True)
+
+
+def load_partitions(path):
+    with open(path) as f:
+        p = json.load(f)
+    if p.get("schema") != "bowelnca.dev-partitions/1" or "test52" in p["partitions"]:
+        sys.exit("refused: not a development-only partition file")
+    return p
+
+
+def case_paths(args, case):
+    return (os.path.join(args.data, args.image_pattern.format(case=case)),
+            os.path.join(args.data, args.label_pattern.format(case=case)))
+
+
+def load_canonical(path, is_label):
+    import nibabel as nib
+    img = nib.as_closest_canonical(nib.load(path))
+    arr = np.asanyarray(img.dataobj)
+    arr = np.asarray(arr, dtype=np.int16 if is_label else np.float32)
+    return arr, img.affine.astype(np.float64)
+
+
+def load_original(path, is_label):
+    import nibabel as nib
+    img = nib.load(path)
+    arr = np.asarray(np.asanyarray(img.dataobj), dtype=np.int16 if is_label else np.float32)
+    return arr, img.affine.astype(np.float64)
+
+
+# --------------------------------------------------------------------------
+
+
+def cmd_shape(args):
+    parts = load_partitions(args.partitions)
+    exts = []
+    for case in parts["partitions"]["development50"]:
+        ip, _ = case_paths(args, case)
+        img, aff = load_canonical(ip, False)
+        exts.append(PP.body_extent(img, aff, n4=PP.n4_correct))
+    shape = AA.model_shape_for(exts)
+    arr = np.array(exts)
+    print("CASES:", len(exts))
+    print("BODY_EXTENT_MIN:", arr.min(axis=0).tolist(), "MAX:", arr.max(axis=0).tolist(),
+          "MEDIAN:", np.median(arr, axis=0).tolist())
+    print("MODEL_SHAPE:", list(shape))
+    write_private_json(os.path.join(args.work, "model_shape.json"),
+                       {"model_shape": list(shape), "time": now(), "preprocess": PP.PREPROCESS_VERSION})
+
+
+def cmd_preprocess(args):
+    parts = load_partitions(args.partitions)
+    with open(os.path.join(args.work, "model_shape.json")) as f:
+        shape = tuple(json.load(f)["model_shape"])
+    out_dir = os.path.join(args.work, "derived")
+    os.makedirs(out_dir, mode=0o700, exist_ok=True)
+    n_ok, t0 = 0, time.time()
+    for case in parts["partitions"]["development50"]:
+        dst = os.path.join(out_dir, case + ".npz")
+        if os.path.exists(dst):
+            n_ok += 1
+            continue
+        ip, lp = case_paths(args, case)
+        img, aff = load_canonical(ip, False)
+        lab, laff = load_canonical(lp, True)
+        if img.shape != lab.shape or not np.allclose(aff, laff, atol=1e-4):
+            sys.exit("refused: image and label grids differ for a case")
+        pre = PP.preprocess_case(img, lab, aff, shape)
+        tmp = dst + ".tmp.npz"
+        np.savez_compressed(tmp, image=pre.image, label=pre.label, body=pre.body, valid=pre.valid,
+                            affine=pre.affine, history=json.dumps(pre.history))
+        os.replace(tmp, dst)
+        n_ok += 1
+    print("PREPROCESSED:", n_ok, "of", len(parts["partitions"]["development50"]),
+          "MODEL_SHAPE:", list(shape), "SECONDS:", int(time.time() - t0))
+
+
+def load_set(args, cases):
+    out = []
+    for case in cases:
+        z = np.load(os.path.join(args.work, "derived", case + ".npz"))
+        out.append({"case": case, "image": z["image"], "label": z["label"], "valid": z["valid"],
+                    "affine": z["affine"]})
+    return out
+
+
+def setup(args, shape):
+    import torch
+    random.seed(SEED)
+    np.random.seed(SEED)
+    torch.manual_seed(SEED)
+    dev = "cuda" if torch.cuda.is_available() and not args.cpu else "cpu"
+    cfg = AA.model_config(shape, dev, patch_inplane=args.patch_inplane, patch_z=args.patch_z)
+    Model, Loss = AA.load_upstream(args.upstream)
+    model = Model(cfg).to(dev)
+    loss_f = Loss(cfg)
+    return torch, dev, cfg, model, loss_f
+
+
+def batches(rng, data, batch_size):
+    idx = list(range(len(data)))
+    rng.shuffle(idx)
+    for i in range(0, len(idx), batch_size):
+        yield [data[j] for j in idx[i:i + batch_size]]
+
+
+def make_batch(torch, dev, items, rng, augment=True):
+    xs, ys = [], []
+    for it in items:
+        img, lab, val = it["image"], it["label"], it["valid"]
+        if augment:
+            for _ in range(5):
+                p = AA.sample_aug(rng)
+                a_img, a_lab, a_val = AA.augment(img, lab, val, p)
+                if not AA.crops_target(lab, a_lab):
+                    img, lab, val = a_img, a_lab, a_val
+                    break
+        xs.append(torch.from_numpy(np.ascontiguousarray(img))[..., None])
+        ys.append(torch.from_numpy(np.ascontiguousarray(lab.astype(np.float32)))[..., None])
+    return torch.stack(xs).to(dev), torch.stack(ys).to(dev)
+
+
+def environment(torch, dev):
+    env = {"python": platform.python_version(), "machine": platform.machine(), "torch": torch.__version__,
+           "numpy": np.__version__, "device": dev}
+    if dev == "cuda":
+        env["gpu"] = torch.cuda.get_device_name(0)
+        env["cuda"] = torch.version.cuda
+    return env
+
+
+def cmd_probe(args):
+    with open(os.path.join(args.work, "model_shape.json")) as f:
+        shape = tuple(json.load(f)["model_shape"])
+    parts = load_partitions(args.partitions)
+    data = load_set(args, parts["partitions"]["train20"][:args.batch_size])
+    torch, dev, cfg, model, loss_f = setup(args, shape)
+    opt = torch.optim.Adam(model.parameters(), lr=AA.UPSTREAM_DEFAULTS["lr"],
+                           betas=AA.UPSTREAM_DEFAULTS["betas"])
+    rng = np.random.default_rng(SEED)
+    if dev == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+    times, losses = [], []
+    for step in range(args.steps):
+        x, y = make_batch(torch, dev, data, rng)
+        if dev == "cuda":
+            torch.cuda.synchronize()
+        t = time.time()
+        opt.zero_grad()
+        out = model(x, y, 1)
+        loss, _ = loss_f(**out)
+        loss.backward()
+        opt.step()
+        if dev == "cuda":
+            torch.cuda.synchronize()
+        times.append(time.time() - t)
+        losses.append(float(loss.detach()))
+        if not np.isfinite(losses[-1]):
+            sys.exit("refused: non-finite loss at step %d" % (step + 1))
+    model.eval()
+    with torch.no_grad():
+        if dev == "cuda":
+            torch.cuda.synchronize()
+        t = time.time()
+        model(x[:1].clone())
+        if dev == "cuda":
+            torch.cuda.synchronize()
+        infer = time.time() - t
+    sps = float(np.median(times[1:])) if len(times) > 1 else times[0]
+    peak = torch.cuda.max_memory_allocated() / 2 ** 30 if dev == "cuda" else None
+    epochs, spe = AA.epochs_within(args.budget_hours, sps, len(parts["partitions"]["train20"]),
+                                   args.batch_size)
+    rec = {"time": now(), "model_shape": list(shape), "batch_size": args.batch_size,
+           "patch": [args.patch_inplane, args.patch_z], "steps": args.steps,
+           "seconds_per_step_median": sps, "first_step_seconds": times[0],
+           "inference_seconds_full_volume": infer, "peak_gpu_mem_gib": peak,
+           "loss_first": losses[0], "loss_last": losses[-1],
+           "parameters": int(sum(p.numel() for p in model.parameters())),
+           "epochs_within_budget": epochs, "steps_per_epoch": spe, "budget_hours": args.budget_hours,
+           "environment": environment(torch, dev), "upstream_head": git_head(args.upstream),
+           "code_head": git_head(os.path.dirname(os.path.dirname(HERE)))}
+    write_private_json(os.path.join(args.work, "probe-%s.json" % rec["time"].replace(":", "")), rec)
+    print("PROBE:", json.dumps({k: rec[k] for k in ("model_shape", "batch_size", "patch",
+                                                       "seconds_per_step_median", "first_step_seconds",
+                                                       "inference_seconds_full_volume", "peak_gpu_mem_gib",
+                                                       "parameters", "epochs_within_budget",
+                                                       "steps_per_epoch", "loss_first", "loss_last")}))
+
+
+def cmd_train(args):
+    with open(os.path.join(args.work, "model_shape.json")) as f:
+        shape = tuple(json.load(f)["model_shape"])
+    parts = load_partitions(args.partitions)
+    cases = parts["partitions"][args.partition]
+    data = load_set(args, cases)
+    torch, dev, cfg, model, loss_f = setup(args, shape)
+    d = AA.UPSTREAM_DEFAULTS
+    opt = torch.optim.Adam(model.parameters(), lr=d["lr"], betas=d["betas"])
+    sched = torch.optim.lr_scheduler.ExponentialLR(opt, gamma=d["lr_gamma_per_epoch"])
+    ema = AA.EMA(model, d["ema_decay"])
+    run_dir = os.path.join(args.work, "runs", args.run_id)
+    ckpt = os.path.join(run_dir, "checkpoint.pt")
+    start_epoch, log = 0, []
+    if os.path.exists(ckpt):
+        st = torch.load(ckpt, map_location=dev)
+        model.load_state_dict(st["model"])
+        ema.model.load_state_dict(st["ema"])
+        opt.load_state_dict(st["opt"])
+        sched.load_state_dict(st["sched"])
+        start_epoch, log = st["epoch"], st["log"]
+        rng = np.random.default_rng(SEED + start_epoch)
+        print("RESUMED_AT_EPOCH:", start_epoch)
+    else:
+        os.makedirs(run_dir, mode=0o700, exist_ok=False)
+        rng = np.random.default_rng(SEED)
+        write_private_json(os.path.join(run_dir, "run.json"), {
+            "run_id": args.run_id, "arm": "A", "started": now(), "partition": args.partition,
+            "n_train": len(cases), "epochs": args.epochs, "batch_size": args.batch_size,
+            "seed": SEED, "model_shape": list(shape), "model_config": cfg,
+            "upstream_defaults": {k: (list(v) if isinstance(v, tuple) else v) for k, v in d.items()},
+            "augmentation": {k: (list(v) if isinstance(v, tuple) else v) for k, v in AA.AUGMENTATION.items()},
+            "split_manifest_sha256": parts.get("split_manifest_sha256"),
+            "partitions_sha256": sha256_file(args.partitions),
+            "preprocess": PP.PREPROCESS_VERSION, "arm_a": AA.ARM_A_VERSION,
+            "code_head": git_head(os.path.dirname(os.path.dirname(HERE))),
+            "code_clean": git_clean(os.path.dirname(os.path.dirname(HERE))),
+            "upstream_head": git_head(args.upstream), "upstream_clean": git_clean(args.upstream),
+            "environment": environment(torch, dev)})
+    if dev == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+    t_start = time.time()
+    deadline = t_start + args.max_hours * 3600
+    model.train()
+    for epoch in range(start_epoch, args.epochs):
+        ep_losses = []
+        for items in batches(rng, data, args.batch_size):
+            x, y = make_batch(torch, dev, items, rng)
+            opt.zero_grad()
+            out = model(x, y, 1)
+            loss, _ = loss_f(**out)
+            loss.backward()
+            opt.step()
+            v = float(loss.detach())
+            if not np.isfinite(v):
+                sys.exit("refused: non-finite loss in epoch %d" % (epoch + 1))
+            ep_losses.append(v)
+        sched.step()
+        ema.update(model)
+        log.append([epoch + 1, float(np.mean(ep_losses))])
+        last = epoch + 1 == args.epochs
+        if (epoch + 1) % args.checkpoint_every == 0 or last or time.time() > deadline:
+            torch.save({"model": model.state_dict(), "ema": ema.model.state_dict(), "opt": opt.state_dict(),
+                        "sched": sched.state_dict(), "epoch": epoch + 1, "log": log}, ckpt + ".tmp")
+            os.replace(ckpt + ".tmp", ckpt)
+            peak = torch.cuda.max_memory_allocated() / 2 ** 30 if dev == "cuda" else None
+            print("EPOCH: %d/%d loss %.4f elapsed_h %.2f peak_gib %s" % (
+                epoch + 1, args.epochs, log[-1][1], (time.time() - t_start) / 3600,
+                "%.2f" % peak if peak is not None else "n/a"), flush=True)
+        if time.time() > deadline and not last:
+            print("STOPPED_AT_WALL_CLOCK_LIMIT: epoch", epoch + 1, "(resume with the same command)")
+            return
+    torch.save(ema.model.state_dict(), os.path.join(run_dir, "final_ema.pt"))
+    print("TRAINED:", args.epochs, "epochs; final mean loss %.4f" % log[-1][1])
+
+
+def cmd_evaluate(args):
+    from bowelnca import inverse as INV
+    from bowelnca import metrics as MET
+    with open(os.path.join(args.work, "model_shape.json")) as f:
+        shape = tuple(json.load(f)["model_shape"])
+    parts = load_partitions(args.partitions)
+    cases = parts["partitions"][args.partition]
+    run_dir = os.path.join(args.work, "runs", args.run_id)
+    torch, dev, cfg, model, _ = setup(args, shape)
+    model.load_state_dict(torch.load(os.path.join(run_dir, "final_ema.pt"), map_location=dev))
+    model.eval()
+    policy = INV.ThresholdPolicy()
+    results, times = [], []
+    for item in load_set(args, cases):
+        x = torch.from_numpy(np.ascontiguousarray(item["image"]))[None, ..., None].to(dev)
+        t = time.time()
+        with torch.no_grad():
+            prob = torch.sigmoid(model(x)["logits"])[0, ..., 0].float().cpu().numpy().astype(np.float64)
+        times.append(time.time() - t)
+        prob = prob * (item["valid"] > 0)
+        _, lp = case_paths(args, item["case"])
+        ref_lab, ref_aff = load_original(lp, True)
+        src = INV.Grid(tuple(prob.shape), item["affine"])
+        tgt = INV.Grid(tuple(ref_lab.shape), ref_aff)
+        mapped = INV.map_binary_prediction(prob, src, tgt, policy=policy, outside="fill", fill=0.0)
+        ref = ref_lab == PP.TARGET_SOURCE_LABEL
+        results.append(MET.evaluate_case(item["case"], mapped.target_mask, ref, tgt))
+    summary = MET.summarize(results)
+    dice = np.array([r.dice for r in results])
+    boot = np.random.default_rng(SEED)
+    means = [float(np.mean(boot.choice(dice, size=len(dice), replace=True))) for _ in range(2000)]
+    agg = {"partition": args.partition, "n": len(results), "dice_mean": float(dice.mean()),
+           "dice_sd": float(dice.std(ddof=1)) if len(dice) > 1 else None,
+           "dice_median": float(np.median(dice)), "dice_min": float(dice.min()), "dice_max": float(dice.max()),
+           "dice_mean_ci95_bootstrap": [float(np.percentile(means, 2.5)), float(np.percentile(means, 97.5))],
+           "hd95_median_mm": summary.hd95_statistics.median if hasattr(summary.hd95_statistics, "median") else None,
+           "n_empty_prediction": summary.n_empty_prediction,
+           "inference_seconds_median": float(np.median(times)), "threshold_policy": policy.as_dict()}
+    write_private_json(os.path.join(run_dir, "eval-%s.json" % args.partition), {
+        "aggregate": agg, "time": now(),
+        "cases": [{"case": r.case_id, "dice": r.dice, "hd95": r.hd95, "hd95_status": r.hd95_status,
+                   "prediction_empty": r.prediction_empty} for r in results]})
+    print("EVAL:", json.dumps(agg))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("command", choices=["shape", "preprocess", "probe", "train", "evaluate"])
+    ap.add_argument("--data", default="/data/bowelnca/datasets/dev-1")
+    ap.add_argument("--partitions", default="/data/bowelnca/datasets/partitions/dev_partitions.json")
+    ap.add_argument("--work", required=True, help="private work directory (derived data, runs)")
+    ap.add_argument("--upstream", required=True, help="OctreeNCA checkout at the pinned commit")
+    ap.add_argument("--image-pattern", default="{case}_data.nii.gz")
+    ap.add_argument("--label-pattern", default="{case}_label.nii.gz")
+    ap.add_argument("--batch-size", type=int, default=AA.UPSTREAM_DEFAULTS["batch_size"])
+    ap.add_argument("--patch-inplane", type=int, default=AA.UPSTREAM_DEFAULTS["patch_inplane"])
+    ap.add_argument("--patch-z", type=int, default=AA.UPSTREAM_DEFAULTS["patch_z"])
+    ap.add_argument("--steps", type=int, default=20, help="probe steps")
+    ap.add_argument("--budget-hours", type=float, default=20.0)
+    ap.add_argument("--epochs", type=int, default=AA.UPSTREAM_DEFAULTS["n_epochs"])
+    ap.add_argument("--max-hours", type=float, default=20.0, help="hard wall-clock stop for train (resumable)")
+    ap.add_argument("--checkpoint-every", type=int, default=25)
+    ap.add_argument("--partition", default=None)
+    ap.add_argument("--run-id", default="armA-train20-s42")
+    ap.add_argument("--cpu", action="store_true")
+    args = ap.parse_args(argv)
+    if args.max_hours > 24 or args.budget_hours > 24:
+        sys.exit("refused: work above 24 hours needs the scientific lead's explicit permission")
+    if args.partition is None:
+        args.partition = "train20" if args.command == "train" else "selection30"
+    if args.command == "train" and args.partition not in ("train20", "train30", "train40"):
+        sys.exit("refused: training partitions are train20, train30 or train40")
+    {"shape": cmd_shape, "preprocess": cmd_preprocess, "probe": cmd_probe, "train": cmd_train,
+     "evaluate": cmd_evaluate}[args.command](args)
+
+
+if __name__ == "__main__":
+    main()
