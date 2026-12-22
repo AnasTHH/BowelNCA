@@ -56,3 +56,29 @@ def test_augmentation_keeps_the_thick_axis_and_label_values():
 def test_upstream_loader_refuses_a_non_checkout(tmp_path):
     with pytest.raises(AA.ArmAError, match="checkout"):
         AA.load_upstream(str(tmp_path))
+
+
+def test_threaded_augmentation_does_not_depend_on_the_thread_count():
+    pytest.importorskip("scipy")
+    import importlib.util
+    import pathlib
+    from concurrent.futures import ThreadPoolExecutor
+    path = pathlib.Path(__file__).resolve().parents[2] / "scripts" / "arm_a" / "run_arm_a.py"
+    spec = importlib.util.spec_from_file_location("run_arm_a", str(path))
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    gen = np.random.default_rng(1)
+    data = []
+    for _ in range(7):
+        lab = np.zeros((32, 32, 4), np.uint8)
+        lab[12:20, 12:20, 1:3] = 1
+        data.append({"image": gen.random((32, 32, 4)).astype(np.float32), "label": lab,
+                     "valid": np.ones_like(lab)})
+    runs = []
+    for workers in (1, 4):
+        with ThreadPoolExecutor(workers) as pool:
+            runs.append(list(runner.epoch_batches(pool, np.random.default_rng(3), data, 3)))
+    assert [len(b) for b in runs[0]] == [3, 3, 1]
+    for one, four in zip(*runs):
+        for (i1, l1), (i4, l4) in zip(one, four):
+            assert np.array_equal(i1, i4) and np.array_equal(l1, l4)

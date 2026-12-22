@@ -32,7 +32,7 @@ import os
 import sys
 import types
 
-ARM_A_VERSION = "bowelnca.arm_a/1.0.0"
+ARM_A_VERSION = "bowelnca.arm_a/1.1.0"
 UPSTREAM_COMMIT = "0131eeb7282dd07651a59f336deaeddfbb1b53b7"
 
 UPSTREAM_DEFAULTS = {

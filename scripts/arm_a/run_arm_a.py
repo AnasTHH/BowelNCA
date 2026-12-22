@@ -28,6 +28,7 @@ import random
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "src"))
@@ -173,26 +174,36 @@ def setup(args, shape):
     return torch, dev, cfg, model, loss_f
 
 
-def batches(rng, data, batch_size):
+def augmented(item, seed):
+    """One augmented (image, label) from its own seed, so the result does not depend on thread timing."""
+    rng = np.random.default_rng(seed)
+    for _ in range(5):
+        img, lab, _ = AA.augment(item["image"], item["label"], item["valid"], AA.sample_aug(rng))
+        if not AA.crops_target(item["label"], lab):
+            return img, lab
+    return item["image"], item["label"]
+
+
+def epoch_batches(pool, rng, data, batch_size, ahead=2):
+    """Yield one epoch of augmented NumPy batches, prepared ``ahead`` batches early on ``pool`` threads.
+
+    Order and seeds are drawn from ``rng`` up front. SciPy releases the GIL, so threads run in parallel."""
     idx = list(range(len(data)))
     rng.shuffle(idx)
-    for i in range(0, len(idx), batch_size):
-        yield [data[j] for j in idx[i:i + batch_size]]
+    seeds = [int(v) for v in rng.integers(0, 2 ** 63 - 1, size=len(idx))]
+    jobs = [list(zip(idx, seeds))[i:i + batch_size] for i in range(0, len(idx), batch_size)]
+    queue = []
+    for job in jobs:
+        queue.append([pool.submit(augmented, data[j], sd) for j, sd in job])
+        if len(queue) > ahead:
+            yield [f.result() for f in queue.pop(0)]
+    for futures in queue:
+        yield [f.result() for f in futures]
 
 
-def make_batch(torch, dev, items, rng, augment=True):
-    xs, ys = [], []
-    for it in items:
-        img, lab, val = it["image"], it["label"], it["valid"]
-        if augment:
-            for _ in range(5):
-                p = AA.sample_aug(rng)
-                a_img, a_lab, a_val = AA.augment(img, lab, val, p)
-                if not AA.crops_target(lab, a_lab):
-                    img, lab, val = a_img, a_lab, a_val
-                    break
-        xs.append(torch.from_numpy(np.ascontiguousarray(img))[..., None])
-        ys.append(torch.from_numpy(np.ascontiguousarray(lab.astype(np.float32)))[..., None])
+def to_tensors(torch, dev, batch):
+    xs = [torch.from_numpy(np.ascontiguousarray(img))[..., None] for img, _ in batch]
+    ys = [torch.from_numpy(np.ascontiguousarray(lab.astype(np.float32)))[..., None] for _, lab in batch]
     return torch.stack(xs).to(dev), torch.stack(ys).to(dev)
 
 
@@ -209,16 +220,25 @@ def cmd_probe(args):
     with open(os.path.join(args.work, "model_shape.json")) as f:
         shape = tuple(json.load(f)["model_shape"])
     parts = load_partitions(args.partitions)
-    data = load_set(args, parts["partitions"]["train20"][:args.batch_size])
+    data = load_set(args, parts["partitions"]["train20"])
     torch, dev, cfg, model, loss_f = setup(args, shape)
     opt = torch.optim.Adam(model.parameters(), lr=AA.UPSTREAM_DEFAULTS["lr"],
                            betas=AA.UPSTREAM_DEFAULTS["betas"])
     rng = np.random.default_rng(SEED)
     if dev == "cuda":
         torch.cuda.reset_peak_memory_stats()
-    times, losses = [], []
+    times, losses, t_loop = [], [], None
+
+    def stream():
+        while True:
+            yield from epoch_batches(pool, rng, data, args.batch_size)
+
+    pool = ThreadPoolExecutor(args.workers)
+    batches = stream()
     for step in range(args.steps):
-        x, y = make_batch(torch, dev, data, rng)
+        if step == args.steps // 4:
+            t_loop = time.time()                       # pace without warm-up, data preparation included
+        x, y = to_tensors(torch, dev, next(batches))
         if dev == "cuda":
             torch.cuda.synchronize()
         t = time.time()
@@ -233,6 +253,8 @@ def cmd_probe(args):
         losses.append(float(loss.detach()))
         if not np.isfinite(losses[-1]):
             sys.exit("refused: non-finite loss at step %d" % (step + 1))
+    pace = (time.time() - t_loop) / (args.steps - args.steps // 4)
+    pool.shutdown()
     model.eval()
     with torch.no_grad():
         if dev == "cuda":
@@ -244,11 +266,12 @@ def cmd_probe(args):
         infer = time.time() - t
     sps = float(np.median(times[1:])) if len(times) > 1 else times[0]
     peak = torch.cuda.max_memory_allocated() / 2 ** 30 if dev == "cuda" else None
-    epochs, spe = AA.epochs_within(args.budget_hours, sps, len(parts["partitions"]["train20"]),
+    epochs, spe = AA.epochs_within(args.budget_hours, pace, len(parts["partitions"]["train20"]),
                                    args.batch_size)
     rec = {"time": now(), "model_shape": list(shape), "batch_size": args.batch_size,
            "patch": [args.patch_inplane, args.patch_z], "steps": args.steps,
-           "seconds_per_step_median": sps, "first_step_seconds": times[0],
+           "seconds_per_step_median": sps, "loop_seconds_per_step": pace, "workers": args.workers,
+           "first_step_seconds": times[0],
            "inference_seconds_full_volume": infer, "peak_gpu_mem_gib": peak,
            "loss_first": losses[0], "loss_last": losses[-1],
            "parameters": int(sum(p.numel() for p in model.parameters())),
@@ -257,7 +280,8 @@ def cmd_probe(args):
            "code_head": git_head(os.path.dirname(os.path.dirname(HERE)))}
     write_private_json(os.path.join(args.work, "probe-%s.json" % rec["time"].replace(":", "")), rec)
     print("PROBE:", json.dumps({k: rec[k] for k in ("model_shape", "batch_size", "patch",
-                                                       "seconds_per_step_median", "first_step_seconds",
+                                                       "seconds_per_step_median", "loop_seconds_per_step",
+                                                       "workers", "first_step_seconds",
                                                        "inference_seconds_full_volume", "peak_gpu_mem_gib",
                                                        "parameters", "epochs_within_budget",
                                                        "steps_per_epoch", "loss_first", "loss_last")}))
@@ -285,14 +309,14 @@ def cmd_train(args):
         sched.load_state_dict(st["sched"])
         start_epoch, log = st["epoch"], st["log"]
         rng = np.random.default_rng(SEED + start_epoch)
-        print("RESUMED_AT_EPOCH:", start_epoch)
+        print("RESUMED_AT_EPOCH:", start_epoch, flush=True)
     else:
         os.makedirs(run_dir, mode=0o700, exist_ok=False)
         rng = np.random.default_rng(SEED)
         write_private_json(os.path.join(run_dir, "run.json"), {
             "run_id": args.run_id, "arm": "A", "started": now(), "partition": args.partition,
             "n_train": len(cases), "epochs": args.epochs, "batch_size": args.batch_size,
-            "seed": SEED, "model_shape": list(shape), "model_config": cfg,
+            "seed": SEED, "workers": args.workers, "model_shape": list(shape), "model_config": cfg,
             "upstream_defaults": {k: (list(v) if isinstance(v, tuple) else v) for k, v in d.items()},
             "augmentation": {k: (list(v) if isinstance(v, tuple) else v) for k, v in AA.AUGMENTATION.items()},
             "split_manifest_sha256": parts.get("split_manifest_sha256"),
@@ -307,10 +331,11 @@ def cmd_train(args):
     t_start = time.time()
     deadline = t_start + args.max_hours * 3600
     model.train()
+    pool = ThreadPoolExecutor(args.workers)
     for epoch in range(start_epoch, args.epochs):
         ep_losses = []
-        for items in batches(rng, data, args.batch_size):
-            x, y = make_batch(torch, dev, items, rng)
+        for batch in epoch_batches(pool, rng, data, args.batch_size):
+            x, y = to_tensors(torch, dev, batch)
             opt.zero_grad()
             out = model(x, y, 1)
             loss, _ = loss_f(**out)
@@ -489,6 +514,7 @@ def main(argv=None):
     ap.add_argument("--patch-inplane", type=int, default=AA.UPSTREAM_DEFAULTS["patch_inplane"])
     ap.add_argument("--patch-z", type=int, default=AA.UPSTREAM_DEFAULTS["patch_z"])
     ap.add_argument("--steps", type=int, default=20, help="probe steps")
+    ap.add_argument("--workers", type=int, default=4, help="augmentation threads")
     ap.add_argument("--budget-hours", type=float, default=20.0)
     ap.add_argument("--epochs", type=int, default=AA.UPSTREAM_DEFAULTS["n_epochs"])
     ap.add_argument("--max-hours", type=float, default=20.0, help="hard wall-clock stop for train (resumable)")
@@ -499,6 +525,8 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.max_hours > 24 or args.budget_hours > 24:
         sys.exit("refused: work above 24 hours needs the scientific lead's explicit permission")
+    if args.workers < 1 or args.steps < 4:
+        sys.exit("refused: --workers must be at least 1 and --steps at least 4")
     if args.partition is None:
         args.partition = "train20" if args.command == "train" else "selection30"
     if args.command == "train" and args.partition not in ("train20", "train30", "train40"):
