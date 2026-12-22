@@ -3,18 +3,17 @@ project: BowelNCA
 summary: Feature-augmented OctreeNCA for jejunum-ileum MRI segmentation (research, not clinical software).
 state: active
 health: yellow
-phase: Stage 2 split approved (D34); first image-only Arm A run on real development data next
-focus: First Arm A (image-only OctreeNCA) results on the 50 development cases on the Xavier, ahead of everything else (scientific lead's direction, 17 Dec 2026).
+phase: First image-only Arm A run on real development data trained and evaluated; failure analysis next
+focus: Explain the first Arm A (image-only OctreeNCA) development result (plan 7.3) before choosing the next run.
 next:
-  - Build the approved split privately with the D34 amendment inputs (this PR) and send it to the scientific lead for the record
-  - Close the device items the scientific lead listed, then transfer the development cases to the Xavier
-  - Minimal preprocessing and the first Arm A run on the Xavier GPU, measuring memory and speed
-blockers:
-  - Real data goes onto the Xavier only after the listed device items are closed and the transfer is verified against the private manifest
-waiting_on: Anas (private split build, device items, transfer)
-target: first image-only OctreeNCA bowel result on real development data
-updated: 2026-12-17
-updated_by: Claude (D34 recorded; split builder accepts the approved amendment inputs)
+  - Run the exploratory failure analysis and QC overlays on the Xavier (PR #33 code)
+  - Report the first Arm A result privately to the scientific lead with the overlays
+  - Decide the next Arm A run from the analysis
+blockers: []
+waiting_on: Anas (analysis run on the device, PR #33 review)
+target: explained first image-only OctreeNCA bowel result on real development data
+updated: 2026-12-22
+updated_by: Claude (first Arm A run complete; results stay private, D31)
 ---
 
 ## Where we are
@@ -39,7 +38,7 @@ Health is yellow because the Stage 1A report awaits scientific acknowledgment an
 steward is needed, the owner holds the restricted data role and the scientific lead approves the
 audit and split. D32 does not authorize Stage 2. Stage 2 entry conditions are not yet verified: dataset rights, applicable institutional policy and practical access isolation (DATA_GOVERNANCE.md).
 
-On 2026-12-17 the scientific lead approved the Stage 2 reconciliation and the split (D34) and set first Arm A results on real development data as the top priority. Older lines above are history.
+On 2026-12-17 the scientific lead approved the Stage 2 reconciliation and the split (D34) and set first Arm A results on real development data as the top priority. Older lines above are history. The split was built, 50 development cases were transferred and verified, and the first Arm A run finished on 2026-12-22; its figures stay private (D31).
 
 ## Roadmap
 
@@ -48,7 +47,7 @@ On 2026-12-17 the scientific lead approved the Stage 2 reconciliation and the sp
 | 0 Jetson inventory and toolchain proposal | done | Approved 2026-11-26 |
 | 1A Xavier environment | report merged 2026-11-30 (PR #27): D21, W2 and D22 core environment done (OpenBLAS kernel override); issue #7 open pending Dr. Iyad's acknowledgment; D23 deferred; hardware-group review before real data | Review before 1B |
 | 1B Upstream reproduction | in progress: synthetic CPU probe PASS 2026-11-30; synthetic GPU validation recipe in review | D12/D17 done; GPU host, compute caps, dataset authorization; reproduction tolerance or approved exception |
-| 2 Data audit and patient-disjoint split | audit done 2026-12-17 (private; counts match the published 114 pairs, 11 groups, 12 excluded, 102 unique); reconciliation and split approved (D34); private split build next (issue #29) | Private split build and transfer verification |
+| 2 Data audit and patient-disjoint split | audit done 2026-12-17 (private; counts match the published 114 pairs, 11 groups, 12 excluded, 102 unique); reconciliation and split approved (D34); private split built and development transfer verified 2026-12-19 (issue #29) | Scientific lead's record copy |
 | 3 GPU benchmark pilot | planned | Requires 1B and 2 |
 | 4 to 6 Arm screen, design freeze, learning curve | planned | Scientific review, separate HPC approval |
 

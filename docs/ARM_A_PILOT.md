@@ -11,7 +11,8 @@ only aggregate figures go into a report.
 |---|---|
 | `src/bowelnca/preprocess.py` | Plan section 4 steps 1 to 7 (NumPy, SciPy; SimpleITK for N4) |
 | `src/bowelnca/arm_a.py` | Upstream model loading on Python 3.8, hierarchy, plan augmentation, EMA |
-| `scripts/arm_a/run_arm_a.py` | Runner on the Xavier: `shape`, `preprocess`, `probe`, `train`, `evaluate` |
+| `scripts/arm_a/run_arm_a.py` | Runner on the Xavier: `shape`, `preprocess`, `probe`, `train`, `evaluate`, `analyze`, `overlays` |
+| `src/bowelnca/failure_analysis.py` | Error decomposition and overlay drawing |
 | `tests/python/test_preprocess.py`, `tests/python/test_arm_a.py` | Synthetic tests |
 
 The upstream OctreeNCA checkout stays separate, pinned at `0131eeb` (MIT, D12/D17). Nothing is copied or patched.
@@ -35,10 +36,13 @@ The upstream OctreeNCA checkout stays separate, pinned at `0131eeb` (MIT, D12/D1
 | Design | Train on `train20`, evaluate on Selection30 (`validation10` plus the 20 `train40` cases not in `train20`), seed 42 | Plan 6.1 |
 | Epochs | Upstream 2000, reduced only if the measured speed does not fit a 20-hour wall clock (below the 24-hour limit, `CLAUDE.md` rule 12). The probe measures seconds per step and peak GPU memory first; if memory does not fit, batch 1, then smaller patches | Upstream default; scientific lead's direction |
 | Evaluation | EMA weights; sigmoid probability on the model grid, zero on padding, mapped linearly to the original acquisition grid and thresholded at 0.5 (`>`) there (D28, `bowelnca.inverse`); voxels outside the model grid are background. Dice and HD95 with `bowelnca.metrics` (D33); mean Dice with a 2000-resample case bootstrap 95 % interval | D28, D33, plan 6.1 and 7.3 |
+| HD95 guard | The exact brute force is unchanged; the runner raises its pair limit from 250 million to 100 billion, because full-resolution bowel surfaces need about 3 billion pairs | D33 |
+| Epochs run | 1100 of upstream's 2000. CPU augmentation, which the probe did not time, dominates the epoch, so 2000 would exceed the wall-clock limit. `run.json` keeps the first launch's value of 2000 | `CLAUDE.md` rule 12 |
+| Failure analysis | `analyze` compares Selection30 with `train20` (underfitting or overfitting) and splits the error by source label, distance, slice position and volume. Other thresholds and the largest-component variant are diagnostics, never the reported result | Plan 7.3, D28 |
 | Run record | `run.json` per run with commits, partition and split-manifest digests, seed, environment, configuration, steps, memory and wall clock (`CLAUDE.md` rule 10). Binding to the P8 run manifest needs the split manifest, which stays off the Xavier; recorded as a follow-up | Rule 10, D31 |
 
 ## Not done in the pilot (follow-ups)
 
-- QC overlays for every development scan for the scientific lead (plan 4.9) are produced alongside, not as a gate before this pilot, under the 17 Dec direction.
+- QC overlays for every development scan for the scientific lead (plan 4.9) come from `overlays` and stay on the device; they follow the pilot instead of being a gate before this pilot, under the 17 Dec direction.
 - Padded-voxel loss masking.
 - P8 run-manifest records.

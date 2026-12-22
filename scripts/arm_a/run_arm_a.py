@@ -9,6 +9,8 @@ Subcommands, run in this order (each writes only under --work, never into Git):
   train       train on a partition (default train20) for --epochs, checkpoint + resume
   evaluate    predict a partition (default selection30), map to the original grid (D28),
               Dice and HD95 with the single evaluator (bowelnca.metrics)
+  analyze     exploratory failure analysis of selection30 and train20 (plan 7.3)
+  overlays    QC montages of every development scan (plan 4.9), after analyze
 
 Stdout carries only aggregate lines (counts, shapes, timings, summary
 statistics). Per-case results, which name case IDs, go to private files under
@@ -387,9 +389,96 @@ def cmd_evaluate(args):
     print("EVAL:", json.dumps(agg))
 
 
+def cmd_analyze(args):
+    """Failure analysis (plan 7.3) on the original grid; also stores masks for ``overlays``."""
+    from bowelnca import failure_analysis as FA
+    from bowelnca import inverse as INV
+    with open(os.path.join(args.work, "model_shape.json")) as f:
+        shape = tuple(json.load(f)["model_shape"])
+    parts = load_partitions(args.partitions)["partitions"]
+    run_dir = os.path.join(args.work, "runs", args.run_id)
+    out_path = os.path.join(run_dir, "failure-analysis.json")
+    if os.path.exists(out_path):
+        sys.exit("refused: the failure analysis already exists for this run")
+    torch, dev, cfg, model, _ = setup(args, shape)
+    log = torch.load(os.path.join(run_dir, "checkpoint.pt"), map_location="cpu")["log"]
+    model.load_state_dict(torch.load(os.path.join(run_dir, "final_ema.pt"), map_location=dev))
+    model.eval()
+    pred_dir = os.path.join(run_dir, "predictions")
+    os.makedirs(pred_dir, mode=0o700, exist_ok=True)
+    policy, report, private = INV.ThresholdPolicy(), {}, {}
+    if set(parts["train20"]) & set(parts["selection30"]):
+        sys.exit("refused: train20 and selection30 overlap")
+    for name in ("selection30", "train20"):
+        stats, spacings = [], []
+        for item in load_set(args, parts[name]):
+            x = torch.from_numpy(np.ascontiguousarray(item["image"]))[None, ..., None].to(dev)
+            with torch.no_grad():
+                prob = torch.sigmoid(model(x)["logits"])[0, ..., 0].float().cpu().numpy().astype(np.float64)
+            prob = prob * (item["valid"] > 0)
+            np.savez_compressed(os.path.join(pred_dir, item["case"] + ".npz"), pred=prob > policy.threshold)
+            _, lp = case_paths(args, item["case"])
+            lab, aff = load_original(lp, True)
+            src, tgt = INV.Grid(tuple(prob.shape), item["affine"]), INV.Grid(tuple(lab.shape), aff)
+            full = INV.map_binary_prediction(prob, src, tgt, policy=policy, outside="fill", fill=0.0).probabilities
+            spacing = tuple(float(v) for v in np.linalg.norm(aff[:3, :3], axis=0))
+            stats.append(FA.case_stats(full, lab, spacing, int(np.argmax(spacing)), policy.threshold))
+            spacings.append(round(min(spacing), 2))
+            print("ANALYZE_PROGRESS: %s %d/%d" % (name, len(stats), len(parts[name])), flush=True)
+        report[name] = FA.aggregate(stats)
+        report[name]["dice_by_inplane_spacing"] = {
+            "%.2f" % s: {"n": spacings.count(s),
+                         "dice": float(np.mean([a["dice"] for a, b in zip(stats, spacings) if b == s]))}
+            for s in sorted(set(spacings)) if spacings.count(s) >= 3}
+        dice = np.array([s["dice"] for s in stats])
+        report[name]["n_below_0.6"] = int((dice < 0.6).sum())
+        if len(stats) > 2:
+            ml = np.array([s["target_ml"] for s in stats])
+            report[name]["corr_dice_target_volume"] = float(np.corrcoef(dice, ml)[0, 1])
+        low = sorted(stats, key=lambda s: s["dice"])[:5]
+        report[name]["lowest_five"] = FA.aggregate(low)
+        private[name] = [dict(s, case=c) for s, c in zip(stats, parts[name])]
+    losses = [float(v) for _, v in log]
+    step = max(1, len(losses) // 10)
+    report["loss_curve"] = [round(float(np.mean(losses[i:i + step])), 4) for i in range(0, len(losses), step)]
+    report["version"] = FA.FAILURE_ANALYSIS_VERSION
+    write_private_json(out_path, {"aggregate": report, "cases": private, "time": now(),
+                                  "code_head": git_head(os.path.dirname(os.path.dirname(HERE)))})
+    print("ANALYSIS:", json.dumps(_rounded(report)))
+
+
+def _rounded(o):
+    if isinstance(o, dict):
+        return {k: _rounded(v) for k, v in o.items()}
+    if isinstance(o, list):
+        return [_rounded(v) for v in o]
+    return round(o, 3) if isinstance(o, float) else o
+
+
+def cmd_overlays(args):
+    """QC overlays for every development scan (plan 4.9). They show real MRI: they stay on the device."""
+    from PIL import Image
+    from bowelnca import failure_analysis as FA
+    parts = load_partitions(args.partitions)["partitions"]
+    run_dir = os.path.join(args.work, "runs", args.run_id)
+    n = 0
+    for name in ("selection30", "train20"):
+        out = os.path.join(run_dir, "overlays", name)
+        os.makedirs(out, mode=0o700, exist_ok=True)
+        for item in load_set(args, parts[name]):
+            pred = np.load(os.path.join(run_dir, "predictions", item["case"] + ".npz"))["pred"]
+            m = FA.overlay_montage(item["image"], item["label"] > 0, pred)
+            path = os.path.join(out, item["case"] + ".png")
+            Image.fromarray(m).save(path)
+            os.chmod(path, 0o600)
+            n += 1
+    print("OVERLAYS:", n, "written (reference green, prediction red, agreement yellow)")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("command", choices=["shape", "preprocess", "probe", "train", "evaluate"])
+    ap.add_argument("command", choices=["shape", "preprocess", "probe", "train", "evaluate", "analyze",
+                                        "overlays"])
     ap.add_argument("--data", default="/data/bowelnca/datasets/dev-1")
     ap.add_argument("--partitions", default="/data/bowelnca/datasets/partitions/dev_partitions.json")
     ap.add_argument("--work", required=True, help="private work directory (derived data, runs)")
@@ -415,7 +504,7 @@ def main(argv=None):
     if args.command == "train" and args.partition not in ("train20", "train30", "train40"):
         sys.exit("refused: training partitions are train20, train30 or train40")
     {"shape": cmd_shape, "preprocess": cmd_preprocess, "probe": cmd_probe, "train": cmd_train,
-     "evaluate": cmd_evaluate}[args.command](args)
+     "evaluate": cmd_evaluate, "analyze": cmd_analyze, "overlays": cmd_overlays}[args.command](args)
 
 
 if __name__ == "__main__":
