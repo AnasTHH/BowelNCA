@@ -36,6 +36,9 @@ from bowelnca import arm_a as AA  # noqa: E402
 from bowelnca import preprocess as PP  # noqa: E402
 
 SEED = 42
+# HD95 stays the exact brute force of bowelnca.metrics (D33); only its runaway guard is raised. Full-resolution
+# bowel surfaces exceed the 250e6 default (about 3e9 pairs per direction), and memory stays bounded by its tiles.
+EVAL_MAX_PAIRS = 100_000_000_000
 
 
 def now():
@@ -346,7 +349,7 @@ def cmd_evaluate(args):
     model.load_state_dict(torch.load(os.path.join(run_dir, "final_ema.pt"), map_location=dev))
     model.eval()
     policy = INV.ThresholdPolicy()
-    results, times = [], []
+    results, times, t0 = [], [], time.time()
     for item in load_set(args, cases):
         x = torch.from_numpy(np.ascontiguousarray(item["image"]))[None, ..., None].to(dev)
         t = time.time()
@@ -360,7 +363,11 @@ def cmd_evaluate(args):
         tgt = INV.Grid(tuple(ref_lab.shape), ref_aff)
         mapped = INV.map_binary_prediction(prob, src, tgt, policy=policy, outside="fill", fill=0.0)
         ref = ref_lab == PP.TARGET_SOURCE_LABEL
-        results.append(MET.evaluate_case(item["case"], mapped.target_mask, ref, tgt))
+        results.append(MET.evaluate_case(item["case"], mapped.target_mask, ref, tgt,
+                                         max_pairs=EVAL_MAX_PAIRS))
+        print("EVAL_PROGRESS: %d/%d mean_dice_so_far %.4f elapsed_min %.1f" % (
+            len(results), len(cases), float(np.mean([r.dice for r in results])), (time.time() - t0) / 60),
+            flush=True)
     summary = MET.summarize(results)
     dice = np.array([r.dice for r in results])
     boot = np.random.default_rng(SEED)
@@ -373,7 +380,8 @@ def cmd_evaluate(args):
            "n_empty_prediction": summary.n_empty_prediction,
            "inference_seconds_median": float(np.median(times)), "threshold_policy": policy.as_dict()}
     write_private_json(os.path.join(run_dir, "eval-%s.json" % args.partition), {
-        "aggregate": agg, "time": now(),
+        "aggregate": agg, "time": now(), "hd95_max_pairs": EVAL_MAX_PAIRS,
+        "code_head": git_head(os.path.dirname(os.path.dirname(HERE))),
         "cases": [{"case": r.case_id, "dice": r.dice, "hd95": r.hd95, "hd95_status": r.hd95_status,
                    "prediction_empty": r.prediction_empty} for r in results]})
     print("EVAL:", json.dumps(agg))
