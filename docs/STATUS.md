@@ -3,17 +3,17 @@ project: BowelNCA
 summary: Feature-augmented OctreeNCA for jejunum-ileum MRI segmentation (research, not clinical software).
 state: active
 health: yellow
-phase: First image-only Arm A run on real development data trained and evaluated; failure analysis next
-focus: Explain the first Arm A (image-only OctreeNCA) development result (plan 7.3) before choosing the next run.
+phase: Split frozen; second image-only Arm A run (full upstream schedule) training on the Xavier
+focus: Final-epoch result of the second Arm A run, with the error breakdown by region and type.
 next:
-  - Run the exploratory failure analysis and QC overlays on the Xavier (PR #33 code)
-  - Report the first Arm A result privately to the scientific lead with the overlays
-  - Decide the next Arm A run from the analysis
+  - Confirm the body directions of the scans and send the private overlay PDF to the scientific lead
+  - Evaluate and analyze the second Arm A run when it finishes
+  - Prepare image-only Arm D, to follow if the plan threshold is not reached
 blockers: []
-waiting_on: Anas (analysis run on the device, PR #33 review)
+waiting_on: Anas (device commands, PR #33 review)
 target: explained first image-only OctreeNCA bowel result on real development data
 updated: 2026-12-22
-updated_by: Claude (first Arm A run complete; results stay private, D31)
+updated_by: Claude (split frozen; second Arm A run in progress; results stay private, D31)
 ---
 
 ## Where we are
@@ -47,7 +47,7 @@ On 2026-12-17 the scientific lead approved the Stage 2 reconciliation and the sp
 | 0 Jetson inventory and toolchain proposal | done | Approved 2026-11-26 |
 | 1A Xavier environment | report merged 2026-11-30 (PR #27): D21, W2 and D22 core environment done (OpenBLAS kernel override); issue #7 open pending Dr. Iyad's acknowledgment; D23 deferred; hardware-group review before real data | Review before 1B |
 | 1B Upstream reproduction | in progress: synthetic CPU probe PASS 2026-11-30; synthetic GPU validation recipe in review | D12/D17 done; GPU host, compute caps, dataset authorization; reproduction tolerance or approved exception |
-| 2 Data audit and patient-disjoint split | audit done 2026-12-17 (private; counts match the published 114 pairs, 11 groups, 12 excluded, 102 unique); reconciliation and split approved (D34); private split built and development transfer verified 2026-12-19 (issue #29) | Scientific lead's record copy |
+| 2 Data audit and patient-disjoint split | audit done 2026-12-17 (private; counts match the published 114 pairs, 11 groups, 12 excluded, 102 unique); reconciliation and split approved (D34); private split built and development transfer verified 2026-12-19 (issue #29) | Split approved and frozen 2026-12-22 |
 | 3 GPU benchmark pilot | planned | Requires 1B and 2 |
 | 4 to 6 Arm screen, design freeze, learning curve | planned | Scientific review, separate HPC approval |
 

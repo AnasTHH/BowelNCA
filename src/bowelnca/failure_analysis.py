@@ -7,7 +7,7 @@ development data, never a tuned result. Per-case output is private (D31).
 
 import numpy as np
 
-FAILURE_ANALYSIS_VERSION = "bowelnca.failure-analysis/1.0.0"
+FAILURE_ANALYSIS_VERSION = "bowelnca.failure-analysis/1.1.0"
 THRESHOLDS = (0.3, 0.4, 0.5, 0.6, 0.7)
 FAR_MM = (10.0, 20.0)
 UPPER_GI, TARGET, LOWER_GI = (1, 2), 3, tuple(range(4, 11))
@@ -92,6 +92,105 @@ def aggregate(stats):
         out[k] = {j: _mean(s[k][j] for s in stats) for j in stats[0][k]}
     out["dice_by_slice_third"] = [_mean(s["dice_by_slice_third"][i] for s in stats) for i in range(3)]
     return out
+
+
+#: Source labels used to find the body axes (Zhong et al. 2025, ten segments numbered 1 to 10).
+STOMACH, ASCENDING, TRANSVERSE, DESCENDING, RECTUM = 1, 6, 7, 8, 10
+
+
+def label_centroids(source_labels, spacing):
+    """Centroid in mm along each array axis for the landmark labels that are present."""
+    lab = np.asarray(source_labels)
+    out = {}
+    for v in (STOMACH, ASCENDING, TRANSVERSE, DESCENDING, RECTUM):
+        idx = np.argwhere(lab == v)
+        if len(idx):
+            out[v] = [float(a) for a in idx.mean(axis=0) * np.asarray(spacing, dtype=float)]
+    return out
+
+
+def infer_axes(centroids, min_agreement=0.8):
+    """Body axes of the arrays from organ positions, independent of the NIfTI header.
+
+    Superior runs from rectum to stomach, left from ascending to descending colon, anterior from rectum to
+    transverse colon. Returns ``{direction: {"axis", "sign", "agreement", "mean_mm"}}``; ``sign`` is +1 when the
+    array index grows toward that direction, and ``agreement`` is the fraction of cases with that sign.
+    Raises when a direction is not consistent across cases.
+    """
+    pairs = {"superior": (RECTUM, STOMACH), "left": (ASCENDING, DESCENDING), "anterior": (RECTUM, TRANSVERSE)}
+    out, free = {}, [0, 1, 2]
+    for name in ("superior", "left", "anterior"):
+        a, b = pairs[name]
+        d = np.array([np.subtract(c[b], c[a]) for c in centroids if a in c and b in c], dtype=float)
+        if not len(d):
+            raise ValueError("no case holds the landmarks for %s" % name)
+        mean = d.mean(axis=0)
+        axis = max(free, key=lambda k: abs(mean[k]))
+        sign = 1 if mean[axis] >= 0 else -1
+        agreement = float((d[:, axis] * sign > 0).mean())
+        if agreement < min_agreement:
+            raise ValueError("the %s direction is not consistent across cases (%.2f)" % (name, agreement))
+        out[name] = {"axis": int(axis), "sign": sign, "agreement": agreement, "mean_mm": float(abs(mean[axis])),
+                     "n": int(len(d))}
+        free.remove(axis)
+    return out
+
+
+REGIONS = {"superior": ("inferior", "middle", "superior"), "left": ("right", "middle", "left"),
+           "anterior": ("posterior", "middle", "anterior")}
+
+
+def region_stats(pred, ref, axes):
+    """Dice, precision and recall in thirds of the reference extent along each body axis."""
+    pred, ref = np.asarray(pred, dtype=bool), np.asarray(ref, dtype=bool)
+    if pred.shape != ref.shape or not ref.any():
+        raise ValueError("masks must share one shape and the reference must not be empty")
+    out = {}
+    for name, info in axes.items():
+        p, r = np.moveaxis(pred, info["axis"], 0), np.moveaxis(ref, info["axis"], 0)
+        if info["sign"] < 0:
+            p, r = p[::-1], r[::-1]
+        idx = np.flatnonzero(r.any(axis=(1, 2)))
+        cuts = np.linspace(int(idx[0]), int(idx[-1]) + 1, 4).round().astype(int)
+        for k, region in enumerate(REGIONS[name]):
+            a, b = p[cuts[k]:cuts[k + 1]], r[cuts[k]:cuts[k + 1]]
+            tp = int((a & b).sum())
+            out["%s:%s" % (name, region)] = {"dice": _dice(a, b) if a.any() or b.any() else None,
+                                             "precision": _ratio(tp, a.sum()), "recall": _ratio(tp, b.sum())}
+    return out
+
+
+def aggregate_regions(stats):
+    """Cohort means of ``region_stats`` outputs."""
+    if not stats:
+        raise ValueError("no cases")
+    return {k: {m: _mean(s[k][m] for s in stats) for m in ("dice", "precision", "recall")} for k in stats[0]}
+
+
+def coronal_view(volume, axes):
+    """Array (slice, row, column): anterior slice first, superior up, patient right at image left."""
+    v = np.transpose(np.asarray(volume), [axes[n]["axis"] for n in ("anterior", "superior", "left")])
+    if axes["anterior"]["sign"] > 0:
+        v = v[::-1]
+    if axes["superior"]["sign"] > 0:
+        v = v[:, ::-1]
+    if axes["left"]["sign"] < 0:
+        v = v[:, :, ::-1]
+    return v
+
+
+def slice_pair(image, ref, pred, scale=2):
+    """Two RGB panels for one slice: the plain image, and the same image with both outlines."""
+    def up(a):
+        return np.asarray(a).repeat(scale, axis=0).repeat(scale, axis=1)
+    g = np.clip(up(image) * 255.0, 0, 255).astype(np.uint8)
+    plain = np.stack([g, g, g], axis=-1)
+    over = plain.copy()
+    e_ref, e_pred = edges(up(ref).astype(bool)), edges(up(pred).astype(bool))
+    over[e_ref] = (0, 255, 0)
+    over[e_pred] = (255, 0, 0)
+    over[e_ref & e_pred] = (255, 255, 0)
+    return plain, over
 
 
 def edges(mask):

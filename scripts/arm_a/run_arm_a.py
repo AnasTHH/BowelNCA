@@ -11,6 +11,9 @@ Subcommands, run in this order (each writes only under --work, never into Git):
               Dice and HD95 with the single evaluator (bowelnca.metrics)
   analyze     exploratory failure analysis of selection30 and train20 (plan 7.3)
   overlays    QC montages of every development scan (plan 4.9), after analyze
+  axes        body axes from organ positions (the headers do not match the coronal protocol)
+  regions     Dice by body region from the stored masks, after analyze and axes
+  review      private PDF: the five lowest cases, then --extra-cases
 
 Stdout carries only aggregate lines (counts, shapes, timings, summary
 statistics). Per-case results, which name case IDs, go to private files under
@@ -500,10 +503,125 @@ def cmd_overlays(args):
     print("OVERLAYS:", n, "written (reference green, prediction red, agreement yellow)")
 
 
+def cmd_axes(args):
+    """Find the body axes from organ positions; the headers do not match the published coronal protocol."""
+    from bowelnca import failure_analysis as FA
+    cents, header, named, spacings = [], {}, {}, []
+    for case in load_partitions(args.partitions)["partitions"]["development50"]:
+        import nibabel as nib
+        path = case_paths(args, case)[1]
+        hdr = nib.load(path).header
+        key = "qform=%d sform=%d" % (int(hdr["qform_code"]), int(hdr["sform_code"]))
+        header[key] = header.get(key, 0) + 1
+        lab, aff = load_canonical(path, True)
+        thick = PP.thick_axis(aff)
+        order = [k for k in range(3) if k != thick] + [thick]           # the stored order of preprocess
+        lab, sp = np.transpose(lab, order), np.linalg.norm(aff[:3, :3], axis=0)[order]
+        named["".join("RAS"[k] for k in order)] = named.get("".join("RAS"[k] for k in order), 0) + 1
+        spacings.append(sp)
+        cents.append(FA.label_centroids(lab, sp))
+    axes = FA.infer_axes(cents)
+    out = os.path.join(args.work, "axes.json")
+    if not os.path.exists(out):
+        write_private_json(out, axes)
+    print("HEADER_CODES:", header, "SPACING_MEDIAN:", [round(float(v), 3) for v in np.median(spacings, axis=0)])
+    print("HEADER_AXES:", named)
+    if len(named) != 1:
+        sys.exit("refused: the stored axis order differs between cases")
+    print("BODY_AXES:", json.dumps(_rounded(axes)))
+
+
+def load_axes(args):
+    path = os.path.join(args.work, "axes.json")
+    if not os.path.exists(path):
+        sys.exit("refused: run the axes command first")
+    with open(path) as f:
+        return json.load(f)
+
+
+def load_prediction(run_dir, item):
+    return np.load(os.path.join(run_dir, "predictions", item["case"] + ".npz"))["pred"]
+
+
+def cmd_regions(args):
+    """Dice, precision and recall by body region, from the masks stored by analyze (model grid)."""
+    from bowelnca import failure_analysis as FA
+    axes, parts = load_axes(args), load_partitions(args.partitions)["partitions"]
+    run_dir = os.path.join(args.work, "runs", args.run_id)
+    report = {"grid": "model"}
+    for name in ("selection30", "train20"):
+        rows = []
+        for item in load_set(args, parts[name]):
+            pred, ref = load_prediction(run_dir, item), item["label"] > 0
+            both = int(pred.sum()) + int(ref.sum())
+            rows.append((2.0 * int((pred & ref).sum()) / both, FA.region_stats(pred, ref, axes)))
+        rows.sort(key=lambda r: r[0])
+        report[name] = FA.aggregate_regions([r for _, r in rows])
+        report[name + "_lowest_five"] = FA.aggregate_regions([r for _, r in rows[:5]])
+    print("REGIONS:", json.dumps(_rounded(report)))
+
+
+def cmd_review(args):
+    """Review PDF for the scientific lead: the five lowest Selection30 cases, then --extra-cases.
+
+    Shows real MRI and case numbers: private, never for Git, chat or CI."""
+    import io
+    from PIL import Image, ImageDraw, ImageFont
+    from bowelnca import failure_analysis as FA
+    axes, parts = load_axes(args), load_partitions(args.partitions)["partitions"]
+    run_dir = os.path.join(args.work, "runs", args.run_id)
+    with open(os.path.join(run_dir, "failure-analysis.json")) as f:
+        scored = json.load(f)["cases"]
+    dice = {c["case"]: c["dice"] for rows in scored.values() for c in rows}
+    low = [c["case"] for c in sorted(scored["selection30"], key=lambda c: c["dice"])[:5]]
+    extra = [c for c in (args.extra_cases or "").split(",") if c]
+    if any(c not in parts["development50"] for c in extra):
+        sys.exit("refused: a requested case is not a development case")
+    try:
+        font = ImageFont.load_default(size=30)
+    except (TypeError, OSError, ImportError):
+        font = ImageFont.load_default()
+    chosen = [(c, "lowest %d of 5" % (i + 1)) for i, c in enumerate(low)]
+    chosen += [(c, "requested") for c in extra if c not in low]
+    pages = []
+    for case, why in chosen:
+        item = load_set(args, [case])[0]
+        img, ref = FA.coronal_view(item["image"], axes), FA.coronal_view(item["label"] > 0, axes)
+        pred = FA.coronal_view(load_prediction(run_dir, item), axes)
+        keep = np.flatnonzero((ref | pred).any(axis=(1, 2)))
+        group = "Selection30" if case in parts["selection30"] else "train20 (training case)"
+        title = "Case %s | %s | %s | Dice %.3f" % (case, why, group, dice[case])
+        for at in range(0, len(keep), 4):
+            tiles = [FA.slice_pair(img[k], ref[k], pred[k]) for k in keep[at:at + 4]]
+            h, w = tiles[0][0].shape[:2]
+            page = Image.new("RGB", (4 * w + 50, 2 * (h + 50) + 100), (255, 255, 255))
+            draw = ImageDraw.Draw(page)
+            draw.text((20, 10), title, fill=(0, 0, 0), font=font)
+            draw.text((20, 50), "Reference green, prediction red, both yellow. Superior up, patient right at image "
+                      "left (from organ positions, not the header).", fill=(0, 0, 0), font=font)
+            for j, (plain, over) in enumerate(tiles):
+                x, y = (j % 2) * (2 * w + 30) + 10, 100 + (j // 2) * (h + 50)
+                draw.text((x, y), "Slice %d of %d (1 = most anterior)" % (keep[at + j] + 1, img.shape[0]),
+                          fill=(0, 0, 0), font=font)
+                page.paste(Image.fromarray(plain), (x, y + 40))
+                page.paste(Image.fromarray(over), (x + w + 5, y + 40))
+            pages.append(page)
+    for quality in (88, 75, 60, 45):
+        buf = io.BytesIO()
+        pages[0].save(buf, format="PDF", save_all=True, append_images=pages[1:], resolution=200, quality=quality)
+        if buf.tell() < 18 * 2 ** 20:                                  # stays under common mail limits
+            break
+    path = os.path.join(run_dir, "review.pdf")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(buf.getvalue())
+    print("REVIEW: %d cases, %d pages, %.1f MB" % (len(chosen), len(pages), buf.tell() / 2 ** 20))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("command", choices=["shape", "preprocess", "probe", "train", "evaluate", "analyze",
-                                        "overlays"])
+                                        "overlays", "axes", "regions", "review"])
     ap.add_argument("--data", default="/data/bowelnca/datasets/dev-1")
     ap.add_argument("--partitions", default="/data/bowelnca/datasets/partitions/dev_partitions.json")
     ap.add_argument("--work", required=True, help="private work directory (derived data, runs)")
@@ -521,6 +639,7 @@ def main(argv=None):
     ap.add_argument("--checkpoint-every", type=int, default=25)
     ap.add_argument("--partition", default=None)
     ap.add_argument("--run-id", default="armA-train20-s42")
+    ap.add_argument("--extra-cases", default=None, help="review: comma-separated development cases to append")
     ap.add_argument("--cpu", action="store_true")
     args = ap.parse_args(argv)
     if args.max_hours > 24 or args.budget_hours > 24:
@@ -532,7 +651,8 @@ def main(argv=None):
     if args.command == "train" and args.partition not in ("train20", "train30", "train40"):
         sys.exit("refused: training partitions are train20, train30 or train40")
     {"shape": cmd_shape, "preprocess": cmd_preprocess, "probe": cmd_probe, "train": cmd_train,
-     "evaluate": cmd_evaluate, "analyze": cmd_analyze, "overlays": cmd_overlays}[args.command](args)
+     "evaluate": cmd_evaluate, "analyze": cmd_analyze, "overlays": cmd_overlays,
+     "axes": cmd_axes, "regions": cmd_regions, "review": cmd_review}[args.command](args)
 
 
 if __name__ == "__main__":
