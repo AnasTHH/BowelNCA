@@ -103,3 +103,14 @@ def test_inconsistent_axes_are_refused():
     c = [FA.label_centroids(body(f), (1, 1, 1)) for f in ((), (), (), (1,), (1,))]
     with pytest.raises(ValueError):
         FA.infer_axes(c)
+
+
+def test_arm_d_class_map_is_scored_and_explains_missed_target():
+    lab = np.zeros((10, 10, 6), np.int16)
+    lab[2:8, 2:8, 1:5] = 3
+    cls = np.where(lab == 3, 1, 0)
+    cls[2:5, 2:8, 1:5] = 2                                     # half of the target called lower GI
+    s = FA.case_stats(np.zeros(lab.shape), lab, (1.0, 1.0, 4.0), 2, classes=cls)
+    assert s["recall"] == pytest.approx(0.5) and s["precision"] == 1.0
+    assert s["fn_by_predicted_class"] == {"background": 0.0, "lower_gi": 1.0, "upper_gi": 0.0}
+    assert FA.aggregate([s])["fn_by_predicted_class"]["lower_gi"] == 1.0

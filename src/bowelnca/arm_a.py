@@ -1,5 +1,7 @@
 """Arm A (image-only OctreeNCA) pilot on the Xavier: model setup, training and inference.
 
+Also holds the image-only Arm D variant (D35): four exclusive classes, softmax, Dice + cross entropy.
+
 Plan v1.2 sections 4 to 7, feasibility-first direction (17 Dec 2026). The
 upstream OctreeNCA model is used from a separate checkout pinned at
 ``UPSTREAM_COMMIT`` (MIT, D12/D17); no upstream file is copied or patched.
@@ -32,7 +34,7 @@ import os
 import sys
 import types
 
-ARM_A_VERSION = "bowelnca.arm_a/1.1.0"
+ARM_A_VERSION = "bowelnca.arm_a/1.2.0"
 UPSTREAM_COMMIT = "0131eeb7282dd07651a59f336deaeddfbb1b53b7"
 
 UPSTREAM_DEFAULTS = {
@@ -108,7 +110,12 @@ def hierarchy(model_shape, steps=None, levels=5, patch_inplane=None, patch_z=Non
     return res, patches
 
 
-def model_config(model_shape, device, steps=None, patch_inplane=None, patch_z=None):
+ARMS = {"A": 1, "D": 4}          # output channels: binary sigmoid, or the four softmax classes of plan 3.1
+
+
+def model_config(model_shape, device, steps=None, patch_inplane=None, patch_z=None, arm="A"):
+    if arm not in ARMS:
+        raise ArmAError("arm must be A or D")
     res, patches = hierarchy(model_shape, steps, patch_inplane=patch_inplane, patch_z=patch_z)
     d = UPSTREAM_DEFAULTS
     return {
@@ -116,7 +123,7 @@ def model_config(model_shape, device, steps=None, patch_inplane=None, patch_z=No
         "performance.compile": False,
         "performance.inplace_operations": True,
         "model.input_channels": 1,
-        "model.output_channels": 1,
+        "model.output_channels": ARMS[arm],
         "model.channel_n": d["channel_n"],
         "model.hidden_size": d["hidden_size"],
         "model.fire_rate": d["fire_rate"],
@@ -140,6 +147,24 @@ def model_config(model_shape, device, steps=None, patch_inplane=None, patch_z=No
         "trainer.losses.parameters": [{}, {}],
         "trainer.loss_weights": list(d["loss_weights"]),
     }
+
+
+def arm_d_loss(logits, target, smooth=1.0, **_):
+    """Dice + cross entropy (1:1) for Arm D, channel-last ``(b, h, w, d, 4)``; ``target`` is one-hot.
+
+    Replaces upstream's sigmoid Dice + BCE, which has no exclusive classes. The Dice term keeps the Arm A form
+    (whole batch, smooth 1, also on patches without the class) and averages the three foreground classes, as
+    nnU-Net leaves background out. Returns ``(loss, parts)`` like the upstream losses."""
+    import torch
+    if logits.shape != target.shape or logits.shape[-1] != ARMS["D"]:
+        raise ArmAError("Arm D logits and one-hot target must share a (..., 4) shape")
+    logp = torch.log_softmax(logits, dim=-1)
+    prob, dims = logp.exp(), tuple(range(logits.dim() - 1))
+    inter = (prob * target).sum(dims)
+    dice = 1 - (2 * inter + smooth) / (prob.sum(dims) + target.sum(dims) + smooth)
+    ce = -(logp * target).sum(-1).mean()
+    loss = dice[1:].mean() + ce
+    return loss, {"dice": float(dice[1:].mean().detach()), "ce": float(ce.detach())}
 
 
 def model_shape_for(extents, multiple_inplane=16, multiple_z=4):
@@ -305,9 +330,9 @@ def augment(image, label, valid, p):
 
 
 def crops_target(label_before, label_after, min_kept=0.95):
-    """True when augmentation dropped more than 5 % of the target (plan: reject)."""
-    b = int(label_before.sum())
-    return b > 0 and int(label_after.sum()) < min_kept * b
+    """True when augmentation dropped more than 5 % of the target, class 1 in every arm (plan: reject)."""
+    b = int((label_before == 1).sum())
+    return b > 0 and int((label_after == 1).sum()) < min_kept * b
 
 
 # --------------------------------------------------------------------------

@@ -7,7 +7,7 @@ development data, never a tuned result. Per-case output is private (D31).
 
 import numpy as np
 
-FAILURE_ANALYSIS_VERSION = "bowelnca.failure-analysis/1.1.0"
+FAILURE_ANALYSIS_VERSION = "bowelnca.failure-analysis/1.2.0"
 THRESHOLDS = (0.3, 0.4, 0.5, 0.6, 0.7)
 FAR_MM = (10.0, 20.0)
 UPPER_GI, TARGET, LOWER_GI = (1, 2), 3, tuple(range(4, 11))
@@ -33,11 +33,12 @@ def largest_component(mask):
     return lab == int(sizes.argmax()), int(n)
 
 
-def case_stats(prob, source_labels, spacing, thick_axis, threshold=0.5):
+def case_stats(prob, source_labels, spacing, thick_axis, threshold=0.5, classes=None):
     """Error decomposition for one case; ``prob`` and ``source_labels`` share one grid.
 
     ``spacing`` is the voxel size in mm per array axis. Slice thirds split the slices that hold the target along
-    ``thick_axis``. Returns plain Python numbers.
+    ``thick_axis``. For Arm D, ``classes`` is the argmax class map: it replaces the threshold as the scored mask
+    and adds where missed target went (plan section 6). Returns plain Python numbers.
     """
     from scipy import ndimage as ndi
     prob, lab = np.asarray(prob), np.asarray(source_labels)
@@ -46,7 +47,9 @@ def case_stats(prob, source_labels, spacing, thick_axis, threshold=0.5):
     ref = lab == TARGET
     if not ref.any():
         raise ValueError("the reference has no target voxels")
-    pred = prob > threshold
+    if classes is not None and np.shape(classes) != lab.shape:
+        raise ValueError("classes must share the grid")
+    pred = prob > threshold if classes is None else np.asarray(classes) == 1
     tp, fp = pred & ref, pred & ~ref
     n_fp, n_pred = int(fp.sum()), int(pred.sum())
     out = {"dice": _dice(pred, ref), "precision": _ratio(tp.sum(), n_pred), "recall": _ratio(tp.sum(), ref.sum()),
@@ -62,6 +65,10 @@ def case_stats(prob, source_labels, spacing, thick_axis, threshold=0.5):
         "background": _ratio((fp & (lab == 0)).sum(), n_fp),
         "stomach_duodenum": _ratio((fp & np.isin(lab, UPPER_GI)).sum(), n_fp),
         "lower_gi": _ratio((fp & np.isin(lab, LOWER_GI)).sum(), n_fp)}
+    if classes is not None:
+        missed = np.asarray(classes)[ref & ~pred]
+        out["fn_by_predicted_class"] = {n: _ratio((missed == c).sum(), missed.size)
+                                        for n, c in (("background", 0), ("lower_gi", 2), ("upper_gi", 3))}
     slices = np.flatnonzero(ref.any(axis=tuple(a for a in range(3) if a != thick_axis)))
     lo, hi = int(slices[0]), int(slices[-1]) + 1
     cuts = np.linspace(lo, hi, 4).round().astype(int)
@@ -88,7 +95,9 @@ def aggregate(stats):
     out = {"n": len(stats)}
     for k in scalar:
         out[k] = _mean(s[k] for s in stats)
-    for k in ("dice_by_threshold", "fp_far_fraction", "fp_by_source"):
+    for k in ("dice_by_threshold", "fp_far_fraction", "fp_by_source", "fn_by_predicted_class"):
+        if k not in stats[0]:
+            continue
         out[k] = {j: _mean(s[k][j] for s in stats) for j in stats[0][k]}
     out["dice_by_slice_third"] = [_mean(s["dice_by_slice_third"][i] for s in stats) for i in range(3)]
     return out

@@ -242,6 +242,24 @@ def preprocess_case(image, label, affine, model_shape, n4=n4_correct):
                         axis_order=tuple(order), history=hist)
 
 
+def context_label(label, affine, model_shape, crop_start):
+    """Arm D classes (plan 3.1) on the grid ``preprocess_case`` produced, from its recorded ``crop_start``.
+
+    Same nearest-neighbour resampling, axis order and crop, so class 1 equals the stored binary label exactly;
+    the caller checks that. Needs no image, so N4 is not repeated."""
+    from . import labels as _labels
+    label = np.asarray(label)
+    thick = thick_axis(affine)
+    _, lab, aff = resample_inplane(np.zeros(label.shape, dtype=np.float32), label, affine, thick)
+    lab = np.transpose(lab, [k for k in range(3) if k != thick] + [thick])
+    out = np.zeros(tuple(model_shape), dtype=np.uint8)
+    ends = [(max(s, 0), min(s + t, n)) for s, t, n in zip(crop_start, model_shape, lab.shape)]
+    src = tuple(slice(a, b) for a, b in ends)
+    dst = tuple(slice(a - s, b - s) for (a, b), s in zip(ends, crop_start))
+    out[dst] = _labels.map_arm_d(lab)[src]
+    return out
+
+
 def body_extent(image, affine, n4=None):
     """Body bounding-box extent after resampling, in stored order (for choosing the model shape)."""
     thick = thick_axis(affine)

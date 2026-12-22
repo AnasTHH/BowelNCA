@@ -13,6 +13,7 @@ Subcommands, run in this order (each writes only under --work, never into Git):
   overlays    QC montages of every development scan (plan 4.9), after analyze
   axes        body axes from organ positions (the headers do not match the coronal protocol)
   regions     Dice by body region from the stored masks, after analyze and axes
+  context     Arm D class labels -> <work>/derived-armd/<case>.npz (needed once before --arm D)
   review      private PDF: the five lowest cases, then --extra-cases
 
 Stdout carries only aggregate lines (counts, shapes, timings, summary
@@ -155,25 +156,77 @@ def cmd_preprocess(args):
           "MODEL_SHAPE:", list(shape), "SECONDS:", int(time.time() - t0))
 
 
-def load_set(args, cases):
+def cmd_context(args):
+    """Arm D class labels on the derived grid; class 1 must equal the stored binary label exactly."""
+    parts = load_partitions(args.partitions)
+    out_dir = os.path.join(args.work, "derived-armd")
+    os.makedirs(out_dir, mode=0o700, exist_ok=True)
+    counts = np.zeros(AA.ARMS["D"], dtype=np.int64)
+    cases = parts["partitions"]["development50"]
+    for case in cases:
+        z = np.load(os.path.join(args.work, "derived", case + ".npz"))
+        lab, aff = load_canonical(case_paths(args, case)[1], True)
+        ctx = PP.context_label(lab, aff, z["label"].shape, json.loads(str(z["history"]))["crop_start"])
+        if not np.array_equal(ctx == 1, z["label"] > 0):
+            sys.exit("refused: the class labels do not reproduce the stored target")
+        counts += np.bincount(ctx.ravel(), minlength=len(counts))
+        dst = os.path.join(out_dir, case + ".npz")
+        np.savez_compressed(dst + ".tmp.npz", label=ctx)
+        os.replace(dst + ".tmp.npz", dst)
+    print("CONTEXT: %d of %d cases, target identical; voxel share background/target/lower GI/upper GI: %s" % (
+        len(cases), len(cases), [round(float(v), 4) for v in counts / counts.sum()]))
+
+
+def load_set(args, cases, arm="A"):
     out = []
     for case in cases:
         z = np.load(os.path.join(args.work, "derived", case + ".npz"))
-        out.append({"case": case, "image": z["image"], "label": z["label"], "valid": z["valid"],
+        lab = z["label"] if arm == "A" else np.load(os.path.join(args.work, "derived-armd", case + ".npz"))["label"]
+        out.append({"case": case, "image": z["image"], "label": lab, "valid": z["valid"],
                     "affine": z["affine"]})
     return out
 
 
-def setup(args, shape):
+def run_arm(run_dir):
+    """The arm a run was trained as, from its own record."""
+    with open(os.path.join(run_dir, "run.json")) as f:
+        return json.load(f)["arm"]
+
+
+def predict(torch, dev, model, item, arm):
+    """Probabilities on the model grid: ``(h, w, d)`` for Arm A, ``(4, h, w, d)`` for Arm D; padding is background."""
+    x = torch.from_numpy(np.ascontiguousarray(item["image"]))[None, ..., None].to(dev)
+    with torch.no_grad():
+        logits = model(x)["logits"][0]
+        if arm == "A":
+            return torch.sigmoid(logits)[..., 0].float().cpu().numpy().astype(np.float64) * (item["valid"] > 0)
+        prob = torch.softmax(logits.float(), dim=-1).cpu().numpy().astype(np.float64)
+    prob[item["valid"] == 0] = (1.0, 0.0, 0.0, 0.0)
+    return np.moveaxis(prob / prob.sum(axis=-1, keepdims=True), -1, 0)
+
+
+def to_original(prob, item, tgt, arm):
+    """D28: probabilities mapped linearly to the original grid, then threshold (Arm A) or argmax (Arm D)."""
+    from bowelnca import inverse as INV
+    src = INV.Grid(tuple(prob.shape[-3:]), item["affine"])
+    if arm == "A":
+        return INV.map_binary_prediction(prob, src, tgt, policy=INV.ThresholdPolicy(), outside="fill", fill=0.0)
+    return INV.map_arm_d_prediction(prob, src, tgt, outside="fill", fill=(1.0, 0.0, 0.0, 0.0))
+
+
+def setup(args, shape, arm="A"):
     import torch
     random.seed(SEED)
     np.random.seed(SEED)
     torch.manual_seed(SEED)
     dev = "cuda" if torch.cuda.is_available() and not args.cpu else "cpu"
-    cfg = AA.model_config(shape, dev, patch_inplane=args.patch_inplane, patch_z=args.patch_z)
+    cfg = AA.model_config(shape, dev, patch_inplane=args.patch_inplane, patch_z=args.patch_z, arm=arm)
+    if arm == "D":                                     # upstream has no exclusive-class loss
+        cfg["trainer.losses"], cfg["trainer.losses.parameters"] = ["bowelnca.arm_a.arm_d_loss"], [{}]
+        cfg["trainer.loss_weights"] = [1.0]
     Model, Loss = AA.load_upstream(args.upstream)
     model = Model(cfg).to(dev)
-    loss_f = Loss(cfg)
+    loss_f = Loss(cfg) if arm == "A" else AA.arm_d_loss
     return torch, dev, cfg, model, loss_f
 
 
@@ -204,8 +257,11 @@ def epoch_batches(pool, rng, data, batch_size, ahead=2):
         yield [f.result() for f in futures]
 
 
-def to_tensors(torch, dev, batch):
+def to_tensors(torch, dev, batch, arm="A"):
     xs = [torch.from_numpy(np.ascontiguousarray(img))[..., None] for img, _ in batch]
+    if arm == "D":
+        ys = [torch.from_numpy(np.eye(AA.ARMS["D"], dtype=np.float32)[lab]) for _, lab in batch]
+        return torch.stack(xs).to(dev), torch.stack(ys).to(dev)
     ys = [torch.from_numpy(np.ascontiguousarray(lab.astype(np.float32)))[..., None] for _, lab in batch]
     return torch.stack(xs).to(dev), torch.stack(ys).to(dev)
 
@@ -223,8 +279,8 @@ def cmd_probe(args):
     with open(os.path.join(args.work, "model_shape.json")) as f:
         shape = tuple(json.load(f)["model_shape"])
     parts = load_partitions(args.partitions)
-    data = load_set(args, parts["partitions"]["train20"])
-    torch, dev, cfg, model, loss_f = setup(args, shape)
+    data = load_set(args, parts["partitions"]["train20"], args.arm)
+    torch, dev, cfg, model, loss_f = setup(args, shape, args.arm)
     opt = torch.optim.Adam(model.parameters(), lr=AA.UPSTREAM_DEFAULTS["lr"],
                            betas=AA.UPSTREAM_DEFAULTS["betas"])
     rng = np.random.default_rng(SEED)
@@ -241,7 +297,7 @@ def cmd_probe(args):
     for step in range(args.steps):
         if step == args.steps // 4:
             t_loop = time.time()                       # pace without warm-up, data preparation included
-        x, y = to_tensors(torch, dev, next(batches))
+        x, y = to_tensors(torch, dev, next(batches), args.arm)
         if dev == "cuda":
             torch.cuda.synchronize()
         t = time.time()
@@ -271,7 +327,7 @@ def cmd_probe(args):
     peak = torch.cuda.max_memory_allocated() / 2 ** 30 if dev == "cuda" else None
     epochs, spe = AA.epochs_within(args.budget_hours, pace, len(parts["partitions"]["train20"]),
                                    args.batch_size)
-    rec = {"time": now(), "model_shape": list(shape), "batch_size": args.batch_size,
+    rec = {"time": now(), "arm": args.arm, "model_shape": list(shape), "batch_size": args.batch_size,
            "patch": [args.patch_inplane, args.patch_z], "steps": args.steps,
            "seconds_per_step_median": sps, "loop_seconds_per_step": pace, "workers": args.workers,
            "first_step_seconds": times[0],
@@ -282,7 +338,7 @@ def cmd_probe(args):
            "environment": environment(torch, dev), "upstream_head": git_head(args.upstream),
            "code_head": git_head(os.path.dirname(os.path.dirname(HERE)))}
     write_private_json(os.path.join(args.work, "probe-%s.json" % rec["time"].replace(":", "")), rec)
-    print("PROBE:", json.dumps({k: rec[k] for k in ("model_shape", "batch_size", "patch",
+    print("PROBE:", json.dumps({k: rec[k] for k in ("arm", "model_shape", "batch_size", "patch",
                                                        "seconds_per_step_median", "loop_seconds_per_step",
                                                        "workers", "first_step_seconds",
                                                        "inference_seconds_full_volume", "peak_gpu_mem_gib",
@@ -295,8 +351,8 @@ def cmd_train(args):
         shape = tuple(json.load(f)["model_shape"])
     parts = load_partitions(args.partitions)
     cases = parts["partitions"][args.partition]
-    data = load_set(args, cases)
-    torch, dev, cfg, model, loss_f = setup(args, shape)
+    data = load_set(args, cases, args.arm)
+    torch, dev, cfg, model, loss_f = setup(args, shape, args.arm)
     d = AA.UPSTREAM_DEFAULTS
     opt = torch.optim.Adam(model.parameters(), lr=d["lr"], betas=d["betas"])
     sched = torch.optim.lr_scheduler.ExponentialLR(opt, gamma=d["lr_gamma_per_epoch"])
@@ -305,6 +361,8 @@ def cmd_train(args):
     ckpt = os.path.join(run_dir, "checkpoint.pt")
     start_epoch, log = 0, []
     if os.path.exists(ckpt):
+        if run_arm(run_dir) != args.arm:
+            sys.exit("refused: this run was started as another arm")
         st = torch.load(ckpt, map_location=dev)
         model.load_state_dict(st["model"])
         ema.model.load_state_dict(st["ema"])
@@ -317,7 +375,7 @@ def cmd_train(args):
         os.makedirs(run_dir, mode=0o700, exist_ok=False)
         rng = np.random.default_rng(SEED)
         write_private_json(os.path.join(run_dir, "run.json"), {
-            "run_id": args.run_id, "arm": "A", "started": now(), "partition": args.partition,
+            "run_id": args.run_id, "arm": args.arm, "started": now(), "partition": args.partition,
             "n_train": len(cases), "epochs": args.epochs, "batch_size": args.batch_size,
             "seed": SEED, "workers": args.workers, "model_shape": list(shape), "model_config": cfg,
             "upstream_defaults": {k: (list(v) if isinstance(v, tuple) else v) for k, v in d.items()},
@@ -338,7 +396,7 @@ def cmd_train(args):
     for epoch in range(start_epoch, args.epochs):
         ep_losses = []
         for batch in epoch_batches(pool, rng, data, args.batch_size):
-            x, y = to_tensors(torch, dev, batch)
+            x, y = to_tensors(torch, dev, batch, args.arm)
             opt.zero_grad()
             out = model(x, y, 1)
             loss, _ = loss_f(**out)
@@ -375,23 +433,20 @@ def cmd_evaluate(args):
     parts = load_partitions(args.partitions)
     cases = parts["partitions"][args.partition]
     run_dir = os.path.join(args.work, "runs", args.run_id)
-    torch, dev, cfg, model, _ = setup(args, shape)
+    arm = run_arm(run_dir)
+    torch, dev, cfg, model, _ = setup(args, shape, arm)
     model.load_state_dict(torch.load(os.path.join(run_dir, "final_ema.pt"), map_location=dev))
     model.eval()
     policy = INV.ThresholdPolicy()
     results, times, t0 = [], [], time.time()
     for item in load_set(args, cases):
-        x = torch.from_numpy(np.ascontiguousarray(item["image"]))[None, ..., None].to(dev)
         t = time.time()
-        with torch.no_grad():
-            prob = torch.sigmoid(model(x)["logits"])[0, ..., 0].float().cpu().numpy().astype(np.float64)
+        prob = predict(torch, dev, model, item, arm)
         times.append(time.time() - t)
-        prob = prob * (item["valid"] > 0)
         _, lp = case_paths(args, item["case"])
         ref_lab, ref_aff = load_original(lp, True)
-        src = INV.Grid(tuple(prob.shape), item["affine"])
         tgt = INV.Grid(tuple(ref_lab.shape), ref_aff)
-        mapped = INV.map_binary_prediction(prob, src, tgt, policy=policy, outside="fill", fill=0.0)
+        mapped = to_original(prob, item, tgt, arm)
         ref = ref_lab == PP.TARGET_SOURCE_LABEL
         results.append(MET.evaluate_case(item["case"], mapped.target_mask, ref, tgt,
                                          max_pairs=EVAL_MAX_PAIRS))
@@ -408,7 +463,8 @@ def cmd_evaluate(args):
            "dice_mean_ci95_bootstrap": [float(np.percentile(means, 2.5)), float(np.percentile(means, 97.5))],
            "hd95_median_mm": summary.hd95_statistics.median if hasattr(summary.hd95_statistics, "median") else None,
            "n_empty_prediction": summary.n_empty_prediction,
-           "inference_seconds_median": float(np.median(times)), "threshold_policy": policy.as_dict()}
+           "inference_seconds_median": float(np.median(times)), "arm": arm,
+           "threshold_policy": policy.as_dict() if arm == "A" else "argmax"}
     write_private_json(os.path.join(run_dir, "eval-%s.json" % args.partition), {
         "aggregate": agg, "time": now(), "hd95_max_pairs": EVAL_MAX_PAIRS,
         "code_head": git_head(os.path.dirname(os.path.dirname(HERE))),
@@ -428,7 +484,8 @@ def cmd_analyze(args):
     out_path = os.path.join(run_dir, "failure-analysis.json")
     if os.path.exists(out_path):
         sys.exit("refused: the failure analysis already exists for this run")
-    torch, dev, cfg, model, _ = setup(args, shape)
+    arm = run_arm(run_dir)
+    torch, dev, cfg, model, _ = setup(args, shape, arm)
     log = torch.load(os.path.join(run_dir, "checkpoint.pt"), map_location="cpu")["log"]
     model.load_state_dict(torch.load(os.path.join(run_dir, "final_ema.pt"), map_location=dev))
     model.eval()
@@ -440,17 +497,16 @@ def cmd_analyze(args):
     for name in ("selection30", "train20"):
         stats, spacings = [], []
         for item in load_set(args, parts[name]):
-            x = torch.from_numpy(np.ascontiguousarray(item["image"]))[None, ..., None].to(dev)
-            with torch.no_grad():
-                prob = torch.sigmoid(model(x)["logits"])[0, ..., 0].float().cpu().numpy().astype(np.float64)
-            prob = prob * (item["valid"] > 0)
-            np.savez_compressed(os.path.join(pred_dir, item["case"] + ".npz"), pred=prob > policy.threshold)
+            prob = predict(torch, dev, model, item, arm)
+            np.savez_compressed(os.path.join(pred_dir, item["case"] + ".npz"),
+                                pred=prob > policy.threshold if arm == "A" else np.argmax(prob, axis=0) == 1)
             _, lp = case_paths(args, item["case"])
             lab, aff = load_original(lp, True)
-            src, tgt = INV.Grid(tuple(prob.shape), item["affine"]), INV.Grid(tuple(lab.shape), aff)
-            full = INV.map_binary_prediction(prob, src, tgt, policy=policy, outside="fill", fill=0.0).probabilities
+            mapped = to_original(prob, item, INV.Grid(tuple(lab.shape), aff), arm)
+            full = mapped.probabilities if arm == "A" else mapped.probabilities[1]
             spacing = tuple(float(v) for v in np.linalg.norm(aff[:3, :3], axis=0))
-            stats.append(FA.case_stats(full, lab, spacing, int(np.argmax(spacing)), policy.threshold))
+            stats.append(FA.case_stats(full, lab, spacing, int(np.argmax(spacing)), policy.threshold,
+                                       None if arm == "A" else mapped.classes))
             spacings.append(round(min(spacing), 2))
             print("ANALYZE_PROGRESS: %s %d/%d" % (name, len(stats), len(parts[name])), flush=True)
         report[name] = FA.aggregate(stats)
@@ -469,6 +525,7 @@ def cmd_analyze(args):
     losses = [float(v) for _, v in log]
     step = max(1, len(losses) // 10)
     report["loss_curve"] = [round(float(np.mean(losses[i:i + step])), 4) for i in range(0, len(losses), step)]
+    report["arm"] = arm
     report["version"] = FA.FAILURE_ANALYSIS_VERSION
     write_private_json(out_path, {"aggregate": report, "cases": private, "time": now(),
                                   "code_head": git_head(os.path.dirname(os.path.dirname(HERE)))})
@@ -621,7 +678,7 @@ def cmd_review(args):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("command", choices=["shape", "preprocess", "probe", "train", "evaluate", "analyze",
-                                        "overlays", "axes", "regions", "review"])
+                                        "overlays", "axes", "regions", "review", "context"])
     ap.add_argument("--data", default="/data/bowelnca/datasets/dev-1")
     ap.add_argument("--partitions", default="/data/bowelnca/datasets/partitions/dev_partitions.json")
     ap.add_argument("--work", required=True, help="private work directory (derived data, runs)")
@@ -638,7 +695,8 @@ def main(argv=None):
     ap.add_argument("--max-hours", type=float, default=20.0, help="hard wall-clock stop for train (resumable)")
     ap.add_argument("--checkpoint-every", type=int, default=25)
     ap.add_argument("--partition", default=None)
-    ap.add_argument("--run-id", default="armA-train20-s42")
+    ap.add_argument("--arm", choices=sorted(AA.ARMS), default="A", help="probe and train; later steps read run.json")
+    ap.add_argument("--run-id", default=None, help="default: arm<ARM>-train20-s42")
     ap.add_argument("--extra-cases", default=None, help="review: comma-separated development cases to append")
     ap.add_argument("--cpu", action="store_true")
     args = ap.parse_args(argv)
@@ -648,11 +706,14 @@ def main(argv=None):
         sys.exit("refused: --workers must be at least 1 and --steps at least 4")
     if args.partition is None:
         args.partition = "train20" if args.command == "train" else "selection30"
+    if args.run_id is None:
+        args.run_id = "arm%s-train20-s42" % args.arm
     if args.command == "train" and args.partition not in ("train20", "train30", "train40"):
         sys.exit("refused: training partitions are train20, train30 or train40")
     {"shape": cmd_shape, "preprocess": cmd_preprocess, "probe": cmd_probe, "train": cmd_train,
      "evaluate": cmd_evaluate, "analyze": cmd_analyze, "overlays": cmd_overlays,
-     "axes": cmd_axes, "regions": cmd_regions, "review": cmd_review}[args.command](args)
+     "axes": cmd_axes, "regions": cmd_regions, "review": cmd_review,
+     "context": cmd_context}[args.command](args)
 
 
 if __name__ == "__main__":

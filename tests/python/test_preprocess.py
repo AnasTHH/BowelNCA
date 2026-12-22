@@ -53,6 +53,21 @@ def test_preprocess_shapes_ranges_and_binary_target():
     assert out.valid[out.label > 0].all() and (out.valid == 0).any()
 
 
+def test_context_label_reproduces_the_stored_target():
+    img, lab, aff = coronal_case()
+    lab = lab.copy()
+    free = np.argwhere(lab == 0)
+    for n, v in enumerate((1, 6)):
+        i, j, k = free[len(free) // 2 + 200 * n]
+        block = lab[i:i + 6, j:j + 2, k:k + 6]
+        block[block == 0] = v
+    for shape in ((64, 64, 32), PP.body_extent(img, aff)):
+        out = PP.preprocess_case(img, lab, aff, shape, n4=None)
+        ctx = PP.context_label(lab, aff, shape, out.history["crop_start"])
+        assert np.array_equal(ctx == 1, out.label > 0) and ctx.dtype == np.uint8
+        assert {0, 1} < set(np.unique(ctx)) <= {0, 1, 2, 3}
+
+
 def test_affine_round_trip_to_the_original_grid():
     img, lab, aff = coronal_case()
     out = PP.preprocess_case(img, lab, aff, (64, 64, 32), n4=None)

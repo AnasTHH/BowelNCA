@@ -82,3 +82,27 @@ def test_threaded_augmentation_does_not_depend_on_the_thread_count():
     for one, four in zip(*runs):
         for (i1, l1), (i4, l4) in zip(one, four):
             assert np.array_equal(i1, i4) and np.array_equal(l1, l4)
+
+
+def test_arm_d_loss_is_softmax_dice_plus_cross_entropy():
+    torch = pytest.importorskip("torch")
+    assert AA.model_config((320, 320, 24), "cpu", arm="D")["model.output_channels"] == 4
+    lab = np.random.default_rng(0).integers(0, 4, (2, 6, 6, 4))
+    y = torch.from_numpy(np.eye(4, dtype=np.float32)[lab])
+    perfect, _ = AA.arm_d_loss(20 * y, y)
+    flat, parts = AA.arm_d_loss(torch.zeros_like(y), y)
+    assert float(perfect) < 1e-3 < float(flat)
+    assert parts["ce"] == pytest.approx(np.log(4), abs=1e-5)
+    absent = torch.zeros_like(y)
+    absent[..., 0] = 1
+    assert np.isfinite(float(AA.arm_d_loss(torch.zeros_like(y), absent)[0]))      # patch without any organ
+    with pytest.raises(AA.ArmAError):
+        AA.arm_d_loss(y[..., :1], y[..., :1])
+
+
+def test_target_loss_check_ignores_context_classes():
+    lab = np.zeros((4, 4, 4), np.uint8)
+    lab[0], lab[1] = 1, 2
+    kept = lab.copy()
+    kept[1] = 0
+    assert not AA.crops_target(lab, kept) and AA.crops_target(lab, np.where(lab == 1, 0, lab))
