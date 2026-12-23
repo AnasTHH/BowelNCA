@@ -718,9 +718,10 @@ def cmd_slices(args):
 def cmd_shift(args):
     """Is the back of the volume lost because of where it sits on the slice grid?
 
-    Moves the image forward by 0 to 4 slices, predicts, and moves the prediction back. Upstream's nearest
+    Moves the image forward by 0 to 4 and by 8 slices, predicts, and moves the prediction back. Upstream's nearest
     downsampling reads slices 0, 4, 8, ... at its coarse levels: shifts 1 to 3 change which slices those are, while
-    shift 4 keeps them and only moves the back away from the grid edge. Scores the back third of the target."""
+    4 and 8 keep them and only move the back to grid positions where the training cases more often hold bowel.
+    Scores the back third and the last five slices of the target."""
     from bowelnca import failure_analysis as FA
     axes, parts = load_axes(args), load_partitions(args.partitions)["partitions"]
     if axes["anterior"]["axis"] != 2 or axes["anterior"]["sign"] > 0:
@@ -734,11 +735,14 @@ def cmd_shift(args):
     model.eval()
     report = {"run": args.run_id}
     for name in ("train20", "selection30"):
-        rows = {s: [] for s in range(5)}
-        for item in load_set(args, parts[name]):
-            ref = item["label"] > 0
-            held = np.flatnonzero(ref.any(axis=(0, 1)))
-            start = int(np.linspace(held[0], held[-1] + 1, 4).round()[2])
+        items, starts = load_set(args, parts[name]), []
+        for item in items:
+            held = np.flatnonzero((item["label"] > 0).any(axis=(0, 1)))
+            starts.append((int(np.linspace(held[0], held[-1] + 1, 4).round()[2]), int(held[-1]) - 4))
+        # A shift is used only when no case loses a scored slice.
+        rows = {s: [] for s in (0, 1, 2, 3, 4, 8) if s <= min(a for a, _ in starts)}
+        for item, (start, last) in zip(items, starts):
+            ref, last = item["label"] > 0, max(start, last)
             for s in rows:
                 moved = dict(item)
                 for key in ("image", "valid"):
@@ -750,9 +754,10 @@ def cmd_shift(args):
                 pred[..., s:] = hit[..., :shape[2] - s]
                 p, r = pred[..., start:], ref[..., start:]
                 tp = int((p & r).sum())
-                rows[s].append((2.0 * tp / (int(p.sum()) + int(r.sum())), tp / int(r.sum())))
-        report[name] = {"back_third_dice": {s: float(np.mean([v[0] for v in r])) for s, r in rows.items()},
-                        "back_third_recall": {s: float(np.mean([v[1] for v in r])) for s, r in rows.items()}}
+                end = int((pred[..., last:] & ref[..., last:]).sum()) / int(ref[..., last:].sum())
+                rows[s].append((2.0 * tp / (int(p.sum()) + int(r.sum())), tp / int(r.sum()), end))
+        report[name] = {key: {s: float(np.mean([v[i] for v in r])) for s, r in rows.items()}
+                        for i, key in enumerate(("back_third_dice", "back_third_recall", "last_five_recall"))}
         print("SHIFT_PROGRESS:", name, flush=True)
     print("SHIFT:", json.dumps(_rounded(report)))
 
