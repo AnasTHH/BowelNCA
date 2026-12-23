@@ -18,6 +18,7 @@ Subcommands, run in this order (each writes only under --work, never into Git):
   slices      Dice and recall by coronal slice (train20 and selection30), after analyze and axes
   shift       tests whether the position on the slice grid loses the back of the volume
   isolated    private CSV and PDF of isolated small-bowel labels; edits nothing
+  compare     paired per-case differences between --run-id and --baseline, after analyze of both
 
 Stdout carries only aggregate lines (counts, shapes, timings, summary
 statistics). Per-case results, which name case IDs, go to private files under
@@ -233,17 +234,17 @@ def setup(args, shape, arm="A"):
     return torch, dev, cfg, model, loss_f
 
 
-def augmented(item, seed):
-    """One augmented (image, label) from its own seed, so the result does not depend on thread timing."""
+def augmented(item, seed, slice_shift=0):
+    """One augmented (image, label, real slices) from its own seed, whatever the thread timing."""
     rng = np.random.default_rng(seed)
     for _ in range(5):
-        img, lab, _ = AA.augment(item["image"], item["label"], item["valid"], AA.sample_aug(rng))
+        img, lab, val = AA.augment(item["image"], item["label"], item["valid"], AA.sample_aug(rng, slice_shift))
         if not AA.crops_target(item["label"], lab):
-            return img, lab
-    return item["image"], item["label"]
+            return img, lab, val.any(axis=(0, 1))
+    return item["image"], item["label"], item["valid"].any(axis=(0, 1))
 
 
-def epoch_batches(pool, rng, data, batch_size, ahead=2):
+def epoch_batches(pool, rng, data, batch_size, ahead=2, slice_shift=0):
     """Yield one epoch of augmented NumPy batches, prepared ``ahead`` batches early on ``pool`` threads.
 
     Order and seeds are drawn from ``rng`` up front. SciPy releases the GIL, so threads run in parallel."""
@@ -253,19 +254,22 @@ def epoch_batches(pool, rng, data, batch_size, ahead=2):
     jobs = [list(zip(idx, seeds))[i:i + batch_size] for i in range(0, len(idx), batch_size)]
     queue = []
     for job in jobs:
-        queue.append([pool.submit(augmented, data[j], sd) for j, sd in job])
+        queue.append([pool.submit(augmented, data[j], sd, slice_shift) for j, sd in job])
         if len(queue) > ahead:
             yield [f.result() for f in queue.pop(0)]
     for futures in queue:
         yield [f.result() for f in futures]
 
 
-def to_tensors(torch, dev, batch, arm="A"):
-    xs = [torch.from_numpy(np.ascontiguousarray(img))[..., None] for img, _ in batch]
-    if arm == "D":
-        ys = [torch.from_numpy(np.eye(AA.ARMS["D"], dtype=np.float32)[lab]) for _, lab in batch]
-        return torch.stack(xs).to(dev), torch.stack(ys).to(dev)
-    ys = [torch.from_numpy(np.ascontiguousarray(lab.astype(np.float32)))[..., None] for _, lab in batch]
+def to_tensors(torch, dev, batch, arm="A", mark_padding=False):
+    """Model input and target; ``mark_padding`` adds the channel that ``loss_without_padding`` reads."""
+    xs, ys = [], []
+    for img, lab, real in batch:
+        xs.append(torch.from_numpy(np.ascontiguousarray(img))[..., None])
+        y = np.eye(AA.ARMS["D"], dtype=np.float32)[lab] if arm == "D" else lab.astype(np.float32)[..., None]
+        if mark_padding:
+            y = np.concatenate([y, np.broadcast_to(real[:, None], y.shape[:3] + (1,)).astype(np.float32)], axis=-1)
+        ys.append(torch.from_numpy(np.ascontiguousarray(y)))
     return torch.stack(xs).to(dev), torch.stack(ys).to(dev)
 
 
@@ -287,26 +291,27 @@ def cmd_probe(args):
     opt = torch.optim.Adam(model.parameters(), lr=AA.UPSTREAM_DEFAULTS["lr"],
                            betas=AA.UPSTREAM_DEFAULTS["betas"])
     rng = np.random.default_rng(SEED)
+    masked = args.slice_shift > 0
     if dev == "cuda":
         torch.cuda.reset_peak_memory_stats()
     times, losses, t_loop = [], [], None
 
     def stream():
         while True:
-            yield from epoch_batches(pool, rng, data, args.batch_size)
+            yield from epoch_batches(pool, rng, data, args.batch_size, slice_shift=args.slice_shift)
 
     pool = ThreadPoolExecutor(args.workers)
     batches = stream()
     for step in range(args.steps):
         if step == args.steps // 4:
             t_loop = time.time()                       # pace without warm-up, data preparation included
-        x, y = to_tensors(torch, dev, next(batches), args.arm)
+        x, y = to_tensors(torch, dev, next(batches), args.arm, masked)
         if dev == "cuda":
             torch.cuda.synchronize()
         t = time.time()
         opt.zero_grad()
         out = model(x, y, 1)
-        loss, _ = loss_f(**out)
+        loss, _ = AA.loss_without_padding(loss_f, out) if masked else loss_f(**out)
         loss.backward()
         opt.step()
         if dev == "cuda":
@@ -332,6 +337,7 @@ def cmd_probe(args):
                                    args.batch_size)
     rec = {"time": now(), "arm": args.arm, "model_shape": list(shape), "batch_size": args.batch_size,
            "patch": [args.patch_inplane, args.patch_z], "steps": args.steps,
+           "slice_shift": args.slice_shift,
            "seconds_per_step_median": sps, "loop_seconds_per_step": pace, "workers": args.workers,
            "first_step_seconds": times[0],
            "inference_seconds_full_volume": infer, "peak_gpu_mem_gib": peak,
@@ -362,10 +368,13 @@ def cmd_train(args):
     ema = AA.EMA(model, d["ema_decay"])
     run_dir = os.path.join(args.work, "runs", args.run_id)
     ckpt = os.path.join(run_dir, "checkpoint.pt")
-    start_epoch, log = 0, []
+    start_epoch, log, masked = 0, [], args.slice_shift > 0
     if os.path.exists(ckpt):
         if run_arm(run_dir) != args.arm:
             sys.exit("refused: this run was started as another arm")
+        with open(os.path.join(run_dir, "run.json")) as f:
+            if json.load(f).get("slice_shift", 0) != args.slice_shift:
+                sys.exit("refused: this run was started with another slice shift")
         st = torch.load(ckpt, map_location=dev)
         model.load_state_dict(st["model"])
         ema.model.load_state_dict(st["ema"])
@@ -383,6 +392,7 @@ def cmd_train(args):
             "seed": SEED, "workers": args.workers, "model_shape": list(shape), "model_config": cfg,
             "upstream_defaults": {k: (list(v) if isinstance(v, tuple) else v) for k, v in d.items()},
             "augmentation": {k: (list(v) if isinstance(v, tuple) else v) for k, v in AA.AUGMENTATION.items()},
+            "slice_shift": args.slice_shift, "padded_slices_in_loss": not masked,
             "split_manifest_sha256": parts.get("split_manifest_sha256"),
             "partitions_sha256": sha256_file(args.partitions),
             "preprocess": PP.PREPROCESS_VERSION, "arm_a": AA.ARM_A_VERSION,
@@ -395,14 +405,20 @@ def cmd_train(args):
     t_start = time.time()
     deadline = t_start + args.max_hours * 3600
     model.train()
+    if masked:
+        span, ok = range(-args.slice_shift, args.slice_shift + 1), []
+        for item in data:
+            ok += [not AA.crops_target(item["label"], AA.shift_slices(item["label"], s)) for s in span]
+        print("SLICE_SHIFT: range +/-%d, padded slices left out of the loss, %.3f of case and shift pairs keep "
+              "95 %% of the target" % (args.slice_shift, float(np.mean(ok))), flush=True)
     pool = ThreadPoolExecutor(args.workers)
     for epoch in range(start_epoch, args.epochs):
         ep_losses = []
-        for batch in epoch_batches(pool, rng, data, args.batch_size):
-            x, y = to_tensors(torch, dev, batch, args.arm)
+        for batch in epoch_batches(pool, rng, data, args.batch_size, slice_shift=args.slice_shift):
+            x, y = to_tensors(torch, dev, batch, args.arm, masked)
             opt.zero_grad()
             out = model(x, y, 1)
-            loss, _ = loss_f(**out)
+            loss, _ = AA.loss_without_padding(loss_f, out) if masked else loss_f(**out)
             loss.backward()
             opt.step()
             v = float(loss.detach())
@@ -619,6 +635,32 @@ def cmd_regions(args):
         report[name] = FA.aggregate_regions([r for _, r in rows])
         report[name + "_lowest_five"] = FA.aggregate_regions([r for _, r in rows[:5]])
     print("REGIONS:", json.dumps(_rounded(report)))
+
+
+def cmd_compare(args):
+    """Paired per-case differences on Selection30: Dice (original grid) and Dice by front-to-back third."""
+    from bowelnca import failure_analysis as FA
+    axes, cases = load_axes(args), load_partitions(args.partitions)["partitions"]["selection30"]
+    if not args.baseline or args.baseline == args.run_id:
+        sys.exit("refused: name another run with --baseline")
+    dice, thirds = [], []
+    for run in (args.run_id, args.baseline):
+        run_dir = os.path.join(args.work, "runs", run)
+        with open(os.path.join(run_dir, "eval-selection30.json")) as f:
+            rows = {c["case"]: c["dice"] for c in json.load(f)["cases"]}
+        if sorted(rows) != sorted(cases):
+            sys.exit("refused: a run was not evaluated on exactly the Selection30 cases")
+        dice.append([rows[c] for c in cases])
+        thirds.append([FA.region_stats(load_prediction(run_dir, item), item["label"] > 0, axes)
+                       for item in load_set(args, cases)])
+    report = {"run": args.run_id, "baseline": args.baseline, "dice": FA.paired_difference(*dice)}
+    for region in FA.REGIONS["anterior"]:
+        key = "anterior:" + region
+        pairs = [(a[key]["dice"], b[key]["dice"]) for a, b in zip(*thirds)]
+        pairs = [p for p in pairs if None not in p]
+        report[key] = dict(FA.paired_difference(*zip(*pairs)), run_mean=float(np.mean([a for a, _ in pairs])),
+                           baseline_mean=float(np.mean([b for _, b in pairs])))
+    print("COMPARE:", json.dumps(_rounded(report)))
 
 
 def cmd_review(args):
@@ -873,7 +915,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("command", choices=["shape", "preprocess", "probe", "train", "evaluate", "analyze",
                                         "overlays", "axes", "regions", "review", "context",
-                                        "slices", "shift", "isolated"])
+                                        "slices", "shift", "isolated", "compare"])
     ap.add_argument("--data", default="/data/bowelnca/datasets/dev-1")
     ap.add_argument("--partitions", default="/data/bowelnca/datasets/partitions/dev_partitions.json")
     ap.add_argument("--work", required=True, help="private work directory (derived data, runs)")
@@ -891,6 +933,9 @@ def main(argv=None):
     ap.add_argument("--checkpoint-every", type=int, default=25)
     ap.add_argument("--partition", default=None)
     ap.add_argument("--arm", choices=sorted(AA.ARMS), default="A", help="probe and train; later steps read run.json")
+    ap.add_argument("--slice-shift", type=int, default=0,
+                    help="probe and train: random shift of up to this many whole slices (D36 fixes 3)")
+    ap.add_argument("--baseline", default=None, help="compare: the run to subtract")
     ap.add_argument("--run-id", default=None, help="default: arm<ARM>-train20-s42")
     ap.add_argument("--extra-cases", default=None, help="review: comma-separated development cases to append")
     ap.add_argument("--highest", action="store_true", help="review: the five highest cases instead")
@@ -900,6 +945,8 @@ def main(argv=None):
         sys.exit("refused: work above 24 hours needs the scientific lead's explicit permission")
     if args.workers < 1 or args.steps < 4:
         sys.exit("refused: --workers must be at least 1 and --steps at least 4")
+    if not 0 <= args.slice_shift <= 4:
+        sys.exit("refused: --slice-shift must be between 0 and 4")
     if args.partition is None:
         args.partition = "train20" if args.command == "train" else "selection30"
     if args.run_id is None:
@@ -910,7 +957,7 @@ def main(argv=None):
      "evaluate": cmd_evaluate, "analyze": cmd_analyze, "overlays": cmd_overlays,
      "axes": cmd_axes, "regions": cmd_regions, "review": cmd_review,
      "context": cmd_context,
-     "slices": cmd_slices, "shift": cmd_shift, "isolated": cmd_isolated}[args.command](args)
+     "slices": cmd_slices, "shift": cmd_shift, "isolated": cmd_isolated, "compare": cmd_compare}[args.command](args)
 
 
 if __name__ == "__main__":

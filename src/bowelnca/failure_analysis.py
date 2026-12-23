@@ -7,7 +7,7 @@ development data, never a tuned result. Per-case output is private (D31).
 
 import numpy as np
 
-FAILURE_ANALYSIS_VERSION = "bowelnca.failure-analysis/1.3.1"
+FAILURE_ANALYSIS_VERSION = "bowelnca.failure-analysis/1.4.0"
 THRESHOLDS = (0.3, 0.4, 0.5, 0.6, 0.7)
 FAR_MM = (10.0, 20.0)
 UPPER_GI, TARGET, LOWER_GI = (1, 2), 3, tuple(range(4, 11))
@@ -174,6 +174,19 @@ def aggregate_regions(stats):
     if not stats:
         raise ValueError("no cases")
     return {k: {m: _mean(s[k][m] for s in stats) for m in ("dice", "precision", "recall")} for k in stats[0]}
+
+
+def paired_difference(new, base, seed=42, draws=2000):
+    """Mean per-case difference ``new - base`` with a 95 % percentile bootstrap interval over the cases.
+
+    The interval covers the choice of cases, not the randomness of training."""
+    d = np.asarray(new, dtype=float) - np.asarray(base, dtype=float)
+    if d.ndim != 1 or len(d) < 2 or not np.isfinite(d).all():
+        raise ValueError("need two equally long lists of finite values")
+    means = d[np.random.default_rng(seed).integers(0, len(d), (draws, len(d)))].mean(axis=1)
+    return {"n": len(d), "mean": float(d.mean()), "ci95": [float(v) for v in np.percentile(means, [2.5, 97.5])],
+            "median": float(np.median(d)), "min": float(d.min()), "max": float(d.max()),
+            "n_better": int((d > 0).sum())}
 
 
 def coronal_view(volume, axes):

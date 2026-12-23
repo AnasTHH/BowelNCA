@@ -80,8 +80,61 @@ def test_threaded_augmentation_does_not_depend_on_the_thread_count():
             runs.append(list(runner.epoch_batches(pool, np.random.default_rng(3), data, 3)))
     assert [len(b) for b in runs[0]] == [3, 3, 1]
     for one, four in zip(*runs):
-        for (i1, l1), (i4, l4) in zip(one, four):
-            assert np.array_equal(i1, i4) and np.array_equal(l1, l4)
+        for a, b in zip(one, four):
+            assert all(np.array_equal(u, v) for u, v in zip(a, b))
+
+
+def test_slice_shift_moves_whole_slices_and_leaves_the_other_draws_alone():
+    pytest.importorskip("scipy")
+    a = np.arange(1, 7)[None, None, :] * np.ones((2, 2, 1), int)
+    assert AA.shift_slices(a, 2)[0, 0].tolist() == [0, 0, 1, 2, 3, 4]
+    assert AA.shift_slices(a, -1)[0, 0].tolist() == [2, 3, 4, 5, 6, 0]
+    assert np.array_equal(AA.shift_slices(a, 0), a)
+    with pytest.raises(AA.ArmAError):
+        AA.shift_slices(a, 6)
+    plain, moved = np.random.default_rng(5), np.random.default_rng(5)
+    seen = set()
+    for _ in range(200):
+        p, q = AA.sample_aug(plain), AA.sample_aug(moved, 3)
+        assert p.slice_shift == 0 and AA.dataclasses.replace(q, slice_shift=0) == p
+        seen.add(q.slice_shift)
+    assert seen == set(range(-3, 4))
+    img = np.random.default_rng(0).random((16, 16, 8)).astype(np.float32)
+    lab, val = (img > 0.5).astype(np.uint8), np.ones((16, 16, 8), np.uint8)
+    base = AA.augment(img, lab, val, AA.AugParams(4.0, 1.0, 1.0, 0.0, 1))
+    out = AA.augment(img, lab, val, AA.AugParams(4.0, 1.0, 1.0, 0.0, 1, slice_shift=3))
+    for b, o in zip(base, out):
+        assert np.array_equal(o[..., 3:], b[..., :5]) and not o[..., :3].any()
+
+
+def test_loss_without_padding_ignores_padded_slices():
+    torch = pytest.importorskip("torch")
+    gen = torch.Generator().manual_seed(0)
+    for classes in (1, 4):
+        logits = torch.randn((2, 4, 4, 6, classes), generator=gen)
+        lab = torch.randint(0, 2 if classes == 1 else 4, (2, 4, 4, 6), generator=gen)
+        y = lab[..., None].float() if classes == 1 else torch.eye(4)[lab]
+
+        def loss_f(logits, target, **_):
+            if classes == 4:
+                return AA.arm_d_loss(logits, target)
+            p = torch.sigmoid(logits)
+            dice = 1 - (2 * (p * target).sum() + 1) / (p.sum() + target.sum() + 1)
+            return dice + torch.nn.functional.binary_cross_entropy_with_logits(logits, target), {}
+        keep = torch.ones((2, 4, 4, 6, 1))
+        full = AA.loss_without_padding(loss_f, {"logits": logits, "target": torch.cat([y, keep], -1)})[0]
+        assert float(full) == pytest.approx(float(loss_f(logits, y)[0]), abs=1e-5)
+        keep[..., :2, :] = 0
+        part = AA.loss_without_padding(loss_f, {"logits": logits, "target": torch.cat([y, keep], -1)})[0]
+        assert float(part) == pytest.approx(float(loss_f(logits[..., 2:, :], y[..., 2:, :])[0]), abs=1e-5)
+        wild = logits.clone()
+        wild[..., :2, :] = 50.0
+        again = AA.loss_without_padding(loss_f, {"logits": wild, "target": torch.cat([y, keep], -1)})[0]
+        assert float(again) == float(part)
+        wild.requires_grad_()
+        none = AA.loss_without_padding(loss_f, {"logits": wild, "target": torch.cat([y, 0 * keep], -1)})[0]
+        none.backward()
+        assert float(none) == 0.0 and not wild.grad.any()
 
 
 def test_arm_d_loss_is_softmax_dice_plus_cross_entropy():

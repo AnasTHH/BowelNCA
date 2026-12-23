@@ -150,3 +150,15 @@ def test_rectangles_need_a_nearly_filled_box():
     m[3, 2:5, 3:9] = True                               # too narrow
     assert FA.rectangles(m) == [(0, 2, 8, 3, 9), (1, 2, 8, 3, 9)]
     assert FA.rectangles(m, min_fill=1.0) == [(0, 2, 8, 3, 9)]
+
+
+def test_paired_difference_uses_the_cases_as_pairs():
+    base = np.linspace(0.3, 0.8, 30)
+    d = FA.paired_difference(base + 0.05, base)
+    assert d["mean"] == pytest.approx(0.05) and d["ci95"] == pytest.approx([0.05, 0.05]) and d["n_better"] == 30
+    noisy = base + np.random.default_rng(0).normal(0, 0.1, 30)
+    d = FA.paired_difference(noisy, base)
+    assert d["ci95"][0] < d["mean"] < d["ci95"][1] and d == FA.paired_difference(noisy, base)
+    for bad in (([0.5], [0.4]), ([0.5, np.nan], [0.4, 0.4])):
+        with pytest.raises(ValueError):
+            FA.paired_difference(*bad)

@@ -145,6 +145,7 @@ Initial physical scales are **4, 8, 12 mm**; document whether each number repres
 - Sample a single conservative geometric augmentation per **whole coronal volume**: in-plane rotation up to +/-10 degrees and scaling by 0.9-1.1 around the body, with deterministic seed for reproducibility. Do not rotate indiscriminately through the thick-slice axis; verify the plane with the RAS affine.
 - Apply **the same** geometric transform to MRI (linear interpolation), reference masks (nearest-neighbor), and image-derived body/validity masks (nearest-neighbor). Use a fixed physical output-grid convention and log the transform parameters. Reject transformations that crop target anatomy.
 - Apply intensity gamma/noise to the warped MRI **before** Hessian generation; regenerate tubeness/blobness/scale after both geometric and intensity transforms. Do not rotate or interpolate cached pre-augmentation Hessian maps as substitutes for recalculation.
+- **Amendment D36 (23 Dec 2026):** development runs after this date may add one random whole-slice shift of up to 3 slices along the slice axis, with padded slices excluded from the loss; see `docs/DECISIONS.md`.
 - Generate volume-consistent features before sampling training patches. MRI-only Arm A uses identical MRI/label augmentation distributions; A simply omits the three derived channels.
 - No left-right flips by default. Validation/test have no stochastic augmentation. Include synthetic phantom and visual feature-alignment tests in CI or local tests.
 

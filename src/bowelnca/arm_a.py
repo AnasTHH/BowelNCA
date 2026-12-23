@@ -34,7 +34,7 @@ import os
 import sys
 import types
 
-ARM_A_VERSION = "bowelnca.arm_a/1.2.0"
+ARM_A_VERSION = "bowelnca.arm_a/1.3.0"
 UPSTREAM_COMMIT = "0131eeb7282dd07651a59f336deaeddfbb1b53b7"
 
 UPSTREAM_DEFAULTS = {
@@ -167,6 +167,18 @@ def arm_d_loss(logits, target, smooth=1.0, **_):
     return loss, {"dice": float(dice[1:].mean().detach()), "ce": float(ce.detach())}
 
 
+def loss_without_padding(loss_f, out):
+    """``loss_f`` on the voxels of real slices only (D36).
+
+    The last target channel marks them; upstream crops it together with the target. The kept voxels go to the
+    unchanged loss as one flat volume, so with nothing padded the value is the ordinary loss."""
+    logits, keep = out["logits"], out["target"][..., -1] > 0.5
+    if not bool(keep.any()):                           # every patch of the batch lies in padding
+        return logits.sum() * 0.0, {}
+    flat = {"logits": logits[keep], "target": out["target"][..., :-1][keep]}
+    return loss_f(**{k: v.reshape(1, 1, 1, -1, v.shape[-1]) for k, v in flat.items()})
+
+
 def model_shape_for(extents, multiple_inplane=16, multiple_z=4):
     """Smallest model shape holding every body extent (stored order), rounded up."""
     if not extents:
@@ -291,19 +303,34 @@ class AugParams:
     gamma: float
     noise_sd: float
     seed: int
+    slice_shift: int = 0       # whole slices along the thick axis (D36); 0 in the runs before it
 
 
-def sample_aug(rng):
+def sample_aug(rng, max_slice_shift=0):
+    """One draw. The slice shift comes from its own stream, so the other values match a run without it."""
     a = AUGMENTATION
     gamma = float(rng.uniform(*a["gamma"])) if rng.random() < a["p_intensity"] else 1.0
     noise = a["noise_sd"] if rng.random() < a["p_intensity"] else 0.0
-    return AugParams(angle_deg=float(rng.uniform(-a["rotation_deg"], a["rotation_deg"])),
-                     scale=float(rng.uniform(*a["scale"])), gamma=gamma, noise_sd=noise,
-                     seed=int(rng.integers(0, 2 ** 31 - 1)))
+    angle, scale = float(rng.uniform(-a["rotation_deg"], a["rotation_deg"])), float(rng.uniform(*a["scale"]))
+    seed, shift = int(rng.integers(0, 2 ** 31 - 1)), 0
+    if max_slice_shift:
+        import numpy as np
+        shift = int(np.random.default_rng([seed, 1]).integers(-max_slice_shift, max_slice_shift + 1))
+    return AugParams(angle_deg=angle, scale=scale, gamma=gamma, noise_sd=noise, seed=seed, slice_shift=shift)
+
+
+def shift_slices(a, s):
+    """Move ``a`` by ``s`` whole slices along the last axis; the slices that open up are zero."""
+    import numpy as np
+    if abs(s) >= a.shape[-1]:
+        raise ArmAError("the shift is larger than the volume")
+    out, n = np.zeros_like(a), a.shape[-1] - abs(s)
+    out[..., max(s, 0):max(s, 0) + n] = a[..., max(-s, 0):max(-s, 0) + n]
+    return out
 
 
 def augment(image, label, valid, p):
-    """In-plane rotation and scaling about the volume centre, then gamma and noise.
+    """In-plane rotation and scaling about the volume centre, a whole-slice shift, then gamma and noise.
 
     Same geometric transform for image (linear) and label/validity (nearest);
     the thick (last) axis is never rotated. Arrays are (H, W, D)."""
@@ -321,6 +348,8 @@ def augment(image, label, valid, p):
     img = ndimage.affine_transform(image, mat, off, order=1, mode="constant", cval=0.0)
     lab = ndimage.affine_transform(label, mat, off, order=0, mode="constant", cval=0)
     val = ndimage.affine_transform(valid, mat, off, order=0, mode="constant", cval=0)
+    if p.slice_shift:
+        img, lab, val = (shift_slices(v, p.slice_shift) for v in (img, lab, val))
     rng = np.random.default_rng(p.seed)
     img = np.clip(img, 0.0, 1.0) ** p.gamma
     if p.noise_sd > 0:
