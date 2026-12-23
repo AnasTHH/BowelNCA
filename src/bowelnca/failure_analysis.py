@@ -7,7 +7,7 @@ development data, never a tuned result. Per-case output is private (D31).
 
 import numpy as np
 
-FAILURE_ANALYSIS_VERSION = "bowelnca.failure-analysis/1.3.0"
+FAILURE_ANALYSIS_VERSION = "bowelnca.failure-analysis/1.3.1"
 THRESHOLDS = (0.3, 0.4, 0.5, 0.6, 0.7)
 FAR_MM = (10.0, 20.0)
 UPPER_GI, TARGET, LOWER_GI = (1, 2), 3, tuple(range(4, 11))
@@ -284,15 +284,15 @@ def isolated_components(mask, spacing, link_mm=10.0):
     return lab, sorted(out, key=lambda c: -c["distance_mm"])
 
 
-def rectangles(mask, min_side=3):
-    """Filled axis-aligned rectangles, slice by slice (first axis): ``[(slice, row0, row1, col0, col1)]``.
+def rectangles(mask, min_side=4, min_fill=0.9):
+    """Nearly filled axis-aligned boxes, slice by slice (first axis): ``[(slice, row0, row1, col0, col1)]``.
 
-    Anatomy does not produce them, so they point at an annotation-tool slip."""
+    Anatomy rarely produces them (a disc fills 79 % of its box), so they point at an annotation-tool slip."""
     from scipy import ndimage as ndi
     out = []
     for k, plane in enumerate(np.asarray(mask, dtype=bool)):
         lab, _ = ndi.label(plane)
         for i, (a, b) in enumerate(ndi.find_objects(lab), start=1):
-            if min(a.stop - a.start, b.stop - b.start) >= min_side and (lab[a, b] == i).all():
+            if min(a.stop - a.start, b.stop - b.start) >= min_side and (lab[a, b] == i).mean() >= min_fill:
                 out.append((k, a.start, a.stop, b.start, b.stop))
     return out

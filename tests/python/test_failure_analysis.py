@@ -141,9 +141,12 @@ def test_isolated_components_chain_gaps_and_leave_the_mask_alone():
     assert FA.isolated_components(m[:14], (1.0, 1.0, 4.0))[1] == []
 
 
-def test_rectangles_need_a_filled_box():
-    m = np.zeros((2, 20, 20), bool)
+def test_rectangles_need_a_nearly_filled_box():
+    m = np.zeros((4, 20, 20), bool)
     m[0, 2:8, 3:9] = True
     m[1, 2:8, 3:9] = True
-    m[1, 2, 3] = False
-    assert FA.rectangles(m) == [(0, 2, 8, 3, 9)]
+    m[1, 2, 3] = False                                  # one missing corner is still a square
+    m[2] = np.hypot(*(np.indices((20, 20)) - 9.5)) < 5  # a disc is not
+    m[3, 2:5, 3:9] = True                               # too narrow
+    assert FA.rectangles(m) == [(0, 2, 8, 3, 9), (1, 2, 8, 3, 9)]
+    assert FA.rectangles(m, min_fill=1.0) == [(0, 2, 8, 3, 9)]

@@ -800,7 +800,7 @@ def cmd_isolated(args):
                               mask=comp[..., best] == it["label"]))
         for k, a, b, c, d in FA.rectangles(np.moveaxis(ref, 2, 0)):
             m = np.zeros(ref.shape[:2], dtype=bool)
-            m[a:b, c:d] = True
+            m[a:b, c:d] = ref[a:b, c:d, k]
             hit = [f for f in found if f["case"] == case and f["best"] == k and (f["mask"] & m).any()]
             if hit:
                 hit[0]["reason"] = "isolated, rectangle"
@@ -809,7 +809,7 @@ def cmd_isolated(args):
                           "ml": float(m.sum() * np.prod(spacing) / 1000.0), "first": number(k), "last": number(k),
                           "best": k, "shown": number(k), "at": np.array([(a + b - 1) / 2, (c + d - 1) / 2]),
                           "spacing": spacing, "mask": m})
-    found.sort(key=lambda f: -f["ml"])
+    found.sort(key=lambda f: ("rectangle" not in f["reason"], -f["ml"]))   # rectangles first, so all are pictured
     group = {c: n for n in ("selection30", "train20") for c in parts[n]}
     path = os.path.join(args.work, "isolated-labels.csv")
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", newline="") as f:
