@@ -114,3 +114,36 @@ def test_arm_d_class_map_is_scored_and_explains_missed_target():
     assert s["recall"] == pytest.approx(0.5) and s["precision"] == 1.0
     assert s["fn_by_predicted_class"] == {"background": 0.0, "lower_gi": 1.0, "upper_gi": 0.0}
     assert FA.aggregate([s])["fn_by_predicted_class"]["lower_gi"] == 1.0
+
+
+def test_slice_profile_uses_only_slices_with_target():
+    ref = np.zeros((6, 8, 8), bool)
+    ref[1:5, 2:6, 2:6] = True
+    pred = ref.copy()
+    pred[4] = False                                            # last target slice missed
+    pred[5, 0, 0] = True                                       # prediction beyond the target is not a slice of it
+    c = FA.slice_counts(pred, ref)
+    prof = FA.slice_profile([c, c], [np.arange(6) + 1] * 2)
+    assert sorted(prof) == [2, 3, 4, 5] and prof[2] == {"n": 2, "dice": 1.0, "recall": 1.0, "precision": 1.0}
+    assert prof[5]["recall"] == 0.0 and prof[5]["precision"] is None
+
+
+def test_isolated_components_chain_gaps_and_leave_the_mask_alone():
+    m = np.zeros((60, 20, 6), bool)
+    m[2:12, 2:12, 1:5] = True                                  # main bowel
+    m[18:22, 2:6, 2] = True                                    # 7 mm away: linked
+    m[29:32, 2:6, 2] = True                                    # 8 mm further: linked through the previous one
+    m[50:54, 10:14, 2] = True                                  # isolated
+    before = m.copy()
+    lab, found = FA.isolated_components(m, (1.0, 1.0, 4.0))
+    assert len(found) == 1 and found[0]["voxels"] == 16 and found[0]["distance_mm"] > 18
+    assert lab[51, 11, 2] == found[0]["label"] and np.array_equal(m, before)
+    assert FA.isolated_components(m[:14], (1.0, 1.0, 4.0))[1] == []
+
+
+def test_rectangles_need_a_filled_box():
+    m = np.zeros((2, 20, 20), bool)
+    m[0, 2:8, 3:9] = True
+    m[1, 2:8, 3:9] = True
+    m[1, 2, 3] = False
+    assert FA.rectangles(m) == [(0, 2, 8, 3, 9)]

@@ -7,7 +7,7 @@ development data, never a tuned result. Per-case output is private (D31).
 
 import numpy as np
 
-FAILURE_ANALYSIS_VERSION = "bowelnca.failure-analysis/1.2.0"
+FAILURE_ANALYSIS_VERSION = "bowelnca.failure-analysis/1.3.0"
 THRESHOLDS = (0.3, 0.4, 0.5, 0.6, 0.7)
 FAR_MM = (10.0, 20.0)
 UPPER_GI, TARGET, LOWER_GI = (1, 2), 3, tuple(range(4, 11))
@@ -234,3 +234,65 @@ def overlay_montage(image, ref, pred, n_slices=8, columns=4, scale=2):
         tiles.append(np.zeros_like(tiles[0]))
     rows = [np.concatenate(tiles[i:i + columns], axis=1) for i in range(0, len(tiles), columns)]
     return np.concatenate(rows, axis=0)
+
+
+def slice_counts(pred, ref):
+    """Per slice (first axis): intersection, predicted and reference voxels, as an ``(n, 3)`` integer array."""
+    pred, ref = np.asarray(pred, dtype=bool), np.asarray(ref, dtype=bool)
+    if pred.shape != ref.shape:
+        raise ValueError("masks must share one shape")
+    return np.stack([(m).sum(axis=(1, 2)) for m in (pred & ref, pred, ref)], axis=1).astype(np.int64)
+
+
+def slice_profile(counts, keys):
+    """Cohort profile over slices that hold the target.
+
+    ``counts``: one ``slice_counts`` array per case. ``keys``: one integer array per case that names the bin of each
+    slice (absolute slice number, decile, distance from the end). Returns ``{bin: {n, dice, recall, precision}}``
+    with the mean over cases of the per-case value pooled inside the bin."""
+    rows = {}
+    for c, k in zip(counts, keys):
+        c, k = np.asarray(c), np.asarray(k)
+        for b in np.unique(k[c[:, 2] > 0]):
+            tp, p, r = c[(k == b) & (c[:, 2] > 0)].sum(axis=0)
+            rows.setdefault(int(b), []).append((2.0 * tp / (p + r), tp / r, _ratio(tp, p)))
+    return {b: {"n": len(v), "dice": _mean(x[0] for x in v), "recall": _mean(x[1] for x in v),
+                "precision": _mean(x[2] for x in v)} for b, v in sorted(rows.items())}
+
+
+def isolated_components(mask, spacing, link_mm=10.0):
+    """Components of ``mask`` that no chain of gaps up to ``link_mm`` joins to the largest one.
+
+    Returns ``(labelled array, [{label, voxels, ml, distance_mm}])``, farthest first; the distance is the shortest
+    gap to the linked main bowel. Reports only; masks are never edited."""
+    from scipy import ndimage as ndi
+    lab, n = ndi.label(np.asarray(mask, dtype=bool), structure=np.ones((3, 3, 3)))
+    if n <= 1:
+        return lab, []
+    sizes = np.bincount(lab.ravel(), minlength=n + 1)
+    sizes[0] = 0
+    main, ids = {int(sizes.argmax())}, np.arange(1, n + 1)
+    while True:
+        dist = ndi.distance_transform_edt(~np.isin(lab, sorted(main)), sampling=spacing)
+        gap = ndi.minimum(dist, lab, ids)
+        near = {int(i) for i, g in zip(ids, gap) if g <= link_mm}
+        if near <= main:
+            break
+        main |= near
+    out = [{"label": int(i), "voxels": int(sizes[i]), "ml": float(sizes[i] * np.prod(spacing) / 1000.0),
+            "distance_mm": float(g)} for i, g in zip(ids, gap) if int(i) not in main]
+    return lab, sorted(out, key=lambda c: -c["distance_mm"])
+
+
+def rectangles(mask, min_side=3):
+    """Filled axis-aligned rectangles, slice by slice (first axis): ``[(slice, row0, row1, col0, col1)]``.
+
+    Anatomy does not produce them, so they point at an annotation-tool slip."""
+    from scipy import ndimage as ndi
+    out = []
+    for k, plane in enumerate(np.asarray(mask, dtype=bool)):
+        lab, _ = ndi.label(plane)
+        for i, (a, b) in enumerate(ndi.find_objects(lab), start=1):
+            if min(a.stop - a.start, b.stop - b.start) >= min_side and (lab[a, b] == i).all():
+                out.append((k, a.start, a.stop, b.start, b.stop))
+    return out

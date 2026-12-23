@@ -15,6 +15,9 @@ Subcommands, run in this order (each writes only under --work, never into Git):
   regions     Dice by body region from the stored masks, after analyze and axes
   context     Arm D class labels -> <work>/derived-armd/<case>.npz (needed once before --arm D)
   review      private PDF: the five lowest cases, then --extra-cases
+  slices      Dice and recall by coronal slice (train20 and selection30), after analyze and axes
+  shift       tests whether the position on the slice grid loses the back of the volume
+  isolated    private CSV and PDF of isolated small-bowel labels; edits nothing
 
 Stdout carries only aggregate lines (counts, shapes, timings, summary
 statistics). Per-case results, which name case IDs, go to private files under
@@ -675,10 +678,195 @@ def cmd_review(args):
     print("REVIEW: %d cases, %d pages, %.1f MB" % (len(chosen), len(pages), buf.tell() / 2 ** 20))
 
 
+def _views(args, item, pred, axes):
+    from bowelnca import failure_analysis as FA
+    return tuple(FA.coronal_view(v, axes) for v in (item["image"], item["label"] > 0, pred, item["valid"] > 0))
+
+
+def cmd_slices(args):
+    """Dice and recall by coronal slice for train20 and selection30, from the masks stored by analyze."""
+    from bowelnca import failure_analysis as FA
+    axes, parts = load_axes(args), load_partitions(args.partitions)["partitions"]
+    run_dir = os.path.join(args.work, "runs", args.run_id)
+    report = {"run": args.run_id, "bins": "slice 1 = most anterior"}
+    for name in ("train20", "selection30"):
+        counts, absolute, decile, from_back, light, depth, edge = [], [], [], [], [], [], []
+        for item in load_set(args, parts[name]):
+            img, ref, pred, valid = _views(args, item, load_prediction(run_dir, item), axes)
+            c, k = FA.slice_counts(pred, ref), np.arange(len(ref))
+            held = np.flatnonzero(c[:, 2])
+            a, b = int(held[0]), int(held[-1])
+            counts.append(c)
+            absolute.append(k + 1)
+            decile.append(np.clip((k - a) * 10 // (b - a + 1), 0, 9) + 1)
+            from_back.append(b - k)
+            real = np.flatnonzero(valid.any(axis=(1, 2)))
+            depth.append(len(real))
+            edge.append([a - int(real[0]), int(real[-1]) - b])
+            light.append([float(img[j][ref[j]].mean()) if ref[j].any() else np.nan for j in k])
+        prof = {"by_slice": FA.slice_profile(counts, absolute), "by_decile": FA.slice_profile(counts, decile),
+                "by_slices_from_last": {b: v for b, v in FA.slice_profile(counts, from_back).items() if b < 10}}
+        for b, v in prof["by_decile"].items():
+            v["target_intensity"] = float(np.nanmean([np.nanmean(np.where(d == b, lt, np.nan))
+                                                      for d, lt in zip(decile, light) if (d == b).any()]))
+        prof["real_slices_min_median_max"] = [int(np.min(depth)), float(np.median(depth)), int(np.max(depth))]
+        prof["empty_real_slices_before_and_after_target_median"] = np.median(edge, axis=0).tolist()
+        report[name] = prof
+    print("SLICES:", json.dumps(_rounded(report)))
+
+
+def cmd_shift(args):
+    """Is the back of the volume lost because of where it sits on the slice grid?
+
+    Moves the image forward by 0 to 4 slices, predicts, and moves the prediction back. Upstream's nearest
+    downsampling reads slices 0, 4, 8, ... at its coarse levels: shifts 1 to 3 change which slices those are, while
+    shift 4 keeps them and only moves the back away from the grid edge. Scores the back third of the target."""
+    from bowelnca import failure_analysis as FA
+    axes, parts = load_axes(args), load_partitions(args.partitions)["partitions"]
+    if axes["anterior"]["axis"] != 2 or axes["anterior"]["sign"] > 0:
+        sys.exit("refused: the test assumes slices stored from front to back")
+    run_dir = os.path.join(args.work, "runs", args.run_id)
+    with open(os.path.join(args.work, "model_shape.json")) as f:
+        shape = tuple(json.load(f)["model_shape"])
+    arm = run_arm(run_dir)
+    torch, dev, cfg, model, _ = setup(args, shape, arm)
+    model.load_state_dict(torch.load(os.path.join(run_dir, "final_ema.pt"), map_location=dev))
+    model.eval()
+    report = {"run": args.run_id}
+    for name in ("train20", "selection30"):
+        rows = {s: [] for s in range(5)}
+        for item in load_set(args, parts[name]):
+            ref = item["label"] > 0
+            held = np.flatnonzero(ref.any(axis=(0, 1)))
+            start = int(np.linspace(held[0], held[-1] + 1, 4).round()[2])
+            for s in rows:
+                moved = dict(item)
+                for key in ("image", "valid"):
+                    moved[key] = np.zeros_like(item[key])
+                    moved[key][..., :shape[2] - s] = item[key][..., s:]
+                prob = predict(torch, dev, model, moved, arm)
+                hit = prob > 0.5 if arm == "A" else np.argmax(prob, axis=0) == 1
+                pred = np.zeros_like(ref)
+                pred[..., s:] = hit[..., :shape[2] - s]
+                p, r = pred[..., start:], ref[..., start:]
+                tp = int((p & r).sum())
+                rows[s].append((2.0 * tp / (int(p.sum()) + int(r.sum())), tp / int(r.sum())))
+        report[name] = {"back_third_dice": {s: float(np.mean([v[0] for v in r])) for s, r in rows.items()},
+                        "back_third_recall": {s: float(np.mean([v[1] for v in r])) for s, r in rows.items()}}
+        print("SHIFT_PROGRESS:", name, flush=True)
+    print("SHIFT:", json.dumps(_rounded(report)))
+
+
+def cmd_isolated(args):
+    """Isolated label 3 components in the development labels: private CSV and picture PDF. Edits nothing."""
+    import csv
+    from PIL import Image, ImageDraw, ImageFont
+    from bowelnca import failure_analysis as FA
+    axes, parts = load_axes(args), load_partitions(args.partitions)["partitions"]
+    try:
+        font = ImageFont.load_default(size=22)
+    except (TypeError, OSError, ImportError):
+        font = ImageFont.load_default()
+    found, total_ml = [], 0.0
+    for case in parts["development50"]:
+        lab, aff = load_canonical(case_paths(args, case)[1], True)
+        thick = PP.thick_axis(aff)
+        order = [k for k in range(3) if k != thick] + [thick]
+        ref = np.transpose(lab, order) == PP.TARGET_SOURCE_LABEL
+        spacing = tuple(float(v) for v in np.linalg.norm(aff[:3, :3], axis=0)[order])
+        z = np.load(os.path.join(args.work, "derived", case + ".npz"))
+        offset = int(json.loads(str(z["history"]))["crop_start"][2])
+        depth, flip = z["image"].shape[2], axes["anterior"]["sign"] > 0
+        total_ml += float(ref.sum() * np.prod(spacing) / 1000.0)
+
+        def number(k):                                   # native slice -> slice number of the review PDF
+            k = k - offset
+            return depth - k if flip else k + 1
+        comp, items = FA.isolated_components(ref, spacing)
+        for it in items:
+            idx = np.argwhere(comp == it["label"])
+            planes = np.unique(idx[:, 2])
+            best = int(planes[np.argmax([(idx[:, 2] == p).sum() for p in planes])])
+            nums = sorted(number(int(p)) for p in planes)
+            found.append(dict(it, case=case, reason="isolated", first=nums[0], last=nums[-1], best=best,
+                              shown=number(best), at=idx[idx[:, 2] == best].mean(axis=0)[:2], spacing=spacing,
+                              mask=comp[..., best] == it["label"]))
+        for k, a, b, c, d in FA.rectangles(np.moveaxis(ref, 2, 0)):
+            m = np.zeros(ref.shape[:2], dtype=bool)
+            m[a:b, c:d] = True
+            hit = [f for f in found if f["case"] == case and f["best"] == k and (f["mask"] & m).any()]
+            if hit:
+                hit[0]["reason"] = "isolated, rectangle"
+                continue
+            found.append({"case": case, "reason": "rectangle", "voxels": int(m.sum()), "distance_mm": 0.0,
+                          "ml": float(m.sum() * np.prod(spacing) / 1000.0), "first": number(k), "last": number(k),
+                          "best": k, "shown": number(k), "at": np.array([(a + b - 1) / 2, (c + d - 1) / 2]),
+                          "spacing": spacing, "mask": m})
+    found.sort(key=lambda f: -f["ml"])
+    group = {c: n for n in ("selection30", "train20") for c in parts[n]}
+    path = os.path.join(args.work, "isolated-labels.csv")
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["no", "case", "set", "reason", "first_slice", "last_slice", "voxels", "volume_ml",
+                    "distance_to_main_bowel_mm"])
+        for i, it in enumerate(found, start=1):
+            w.writerow([i, it["case"], group[it["case"]], it["reason"], it["first"], it["last"], it["voxels"],
+                        "%.3f" % it["ml"], "%.1f" % it["distance_mm"]])
+    tiles, side = [], 420
+    for i, it in enumerate(found[:120], start=1):
+        img, _ = load_canonical(case_paths(args, it["case"])[0], False)
+        img = np.transpose(img, order_of(args, it["case"]))[..., it["best"]]
+        lo, hi = np.percentile(img, [0.5, 99.5])
+        plane = np.clip((img - lo) / max(hi - lo, 1e-6), 0, 1)[..., None]
+        view = [FA.coronal_view(v[..., None], axes)[0] for v in (plane[..., 0], it["mask"])]
+        plain, over = FA.slice_pair(view[0], np.zeros_like(view[1], dtype=bool), view[1], scale=2)
+        pair = np.concatenate([plain, over], axis=1)
+        tile = Image.fromarray(pair).resize((2 * side, int(side * pair.shape[0] * 2 / pair.shape[1])))
+        text = "No %d | case %s | slice %d | %.2f ml | %s" % (i, it["case"], it["shown"], it["ml"], it["reason"])
+        if it["distance_mm"]:
+            text += " | %.0f mm away" % it["distance_mm"]
+        tiles.append((text, tile))
+    pages = []
+    for at in range(0, len(tiles), 6):
+        part = tiles[at:at + 6]
+        h = max(t.size[1] for _, t in part) + 40
+        page = Image.new("RGB", (4 * side + 60, 3 * h + 60), (255, 255, 255))
+        draw = ImageDraw.Draw(page)
+        draw.text((20, 10), "Isolated or rectangular small-bowel labels (red outline). Slice numbers match the "
+                  "review PDF. Masks unchanged.", fill=(0, 0, 0), font=font)
+        for j, (text, tile) in enumerate(part):
+            x, y = 20 + (j % 2) * (2 * side + 20), 50 + (j // 2) * h
+            draw.text((x, y), text, fill=(0, 0, 0), font=font)
+            page.paste(tile, (x, y + 32))
+        pages.append(page)
+    if pages:
+        pdf = os.path.join(args.work, "isolated-labels.pdf")
+        with os.fdopen(os.open(pdf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+            pages[0].save(f, format="PDF", save_all=True, append_images=pages[1:], resolution=150, quality=80)
+    iso = [f for f in found if f["reason"] != "rectangle"]
+    ml = sum(f["ml"] for f in iso)
+    asked = [int(c) for c in (args.extra_cases or "").split(",") if c]
+    have = {int(f["case"]) for f in found} if asked else set()
+    print("ISOLATED:", json.dumps(_rounded({
+        "listed": len(found), "isolated": len(iso), "rectangles": sum("rectangle" in f["reason"] for f in found),
+        "cases_with_any": len({f["case"] for f in found}), "isolated_ml_total": ml,
+        "isolated_share_of_label": ml / total_ml, "isolated_over_1_ml": sum(f["ml"] > 1 for f in iso),
+        "train20_cases": len({f["case"] for f in found} & set(parts["train20"])), "pictured": len(tiles),
+        "requested_cases_listed": "%d of %d" % (sum(c in have for c in asked), len(asked))})))
+
+
+def order_of(args, case):
+    """Stored axis order (in-plane, in-plane, slice) of a canonical volume."""
+    import nibabel as nib
+    thick = PP.thick_axis(nib.load(case_paths(args, case)[1]).affine)
+    return [k for k in range(3) if k != thick] + [thick]
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("command", choices=["shape", "preprocess", "probe", "train", "evaluate", "analyze",
-                                        "overlays", "axes", "regions", "review", "context"])
+                                        "overlays", "axes", "regions", "review", "context",
+                                        "slices", "shift", "isolated"])
     ap.add_argument("--data", default="/data/bowelnca/datasets/dev-1")
     ap.add_argument("--partitions", default="/data/bowelnca/datasets/partitions/dev_partitions.json")
     ap.add_argument("--work", required=True, help="private work directory (derived data, runs)")
@@ -713,7 +901,8 @@ def main(argv=None):
     {"shape": cmd_shape, "preprocess": cmd_preprocess, "probe": cmd_probe, "train": cmd_train,
      "evaluate": cmd_evaluate, "analyze": cmd_analyze, "overlays": cmd_overlays,
      "axes": cmd_axes, "regions": cmd_regions, "review": cmd_review,
-     "context": cmd_context}[args.command](args)
+     "context": cmd_context,
+     "slices": cmd_slices, "shift": cmd_shift, "isolated": cmd_isolated}[args.command](args)
 
 
 if __name__ == "__main__":

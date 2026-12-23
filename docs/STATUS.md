@@ -3,17 +3,17 @@ project: BowelNCA
 summary: Feature-augmented OctreeNCA for jejunum-ileum MRI segmentation (research, not clinical software).
 state: active
 health: yellow
-phase: Split frozen; second image-only Arm A run (full upstream schedule) training on the Xavier
-focus: Final-epoch result of the second Arm A run, with the error breakdown by region and type.
+phase: Second image-only Arm A run (full upstream schedule) finished; pipeline check along the slice direction
+focus: Rule out a pipeline fault in the posterior slices before Arm D (D35) continues.
 next:
-  - Confirm the body directions of the scans and send the private overlay PDF to the scientific lead
-  - Evaluate and analyze the second Arm A run when it finishes
-  - Prepare image-only Arm D, to follow if the plan threshold is not reached
+  - Run the by-slice, grid-position and isolated-label checks on the Xavier
+  - Fix and rerun Arm A if a fault is found, otherwise continue image-only Arm D
+  - Report the second Arm A run and the checks privately to the scientific lead
 blockers: []
 waiting_on: Anas (device commands, PR #33 review)
 target: explained first image-only OctreeNCA bowel result on real development data
-updated: 2026-12-22
-updated_by: Claude (split frozen; second Arm A run in progress; results stay private, D31)
+updated: 2026-12-23
+updated_by: Claude (split frozen; second Arm A run finished; results stay private, D31)
 ---
 
 ## Where we are
