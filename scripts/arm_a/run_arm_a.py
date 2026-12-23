@@ -622,7 +622,7 @@ def cmd_regions(args):
 
 
 def cmd_review(args):
-    """Review PDF for the scientific lead: the five lowest Selection30 cases, then --extra-cases.
+    """Review PDF for the scientific lead: the five lowest (or --highest) Selection30 cases, then --extra-cases.
 
     Shows real MRI and case numbers: private, never for Git, chat or CI."""
     import io
@@ -633,7 +633,8 @@ def cmd_review(args):
     with open(os.path.join(run_dir, "failure-analysis.json")) as f:
         scored = json.load(f)["cases"]
     dice = {c["case"]: c["dice"] for rows in scored.values() for c in rows}
-    low = [c["case"] for c in sorted(scored["selection30"], key=lambda c: c["dice"])[:5]]
+    low = [c["case"] for c in sorted(scored["selection30"], key=lambda c: c["dice"], reverse=args.highest)[:5]]
+    side = "highest" if args.highest else "lowest"
     extra = [c for c in (args.extra_cases or "").split(",") if c]
     if any(c not in parts["development50"] for c in extra):
         sys.exit("refused: a requested case is not a development case")
@@ -641,7 +642,7 @@ def cmd_review(args):
         font = ImageFont.load_default(size=30)
     except (TypeError, OSError, ImportError):
         font = ImageFont.load_default()
-    chosen = [(c, "lowest %d of 5" % (i + 1)) for i, c in enumerate(low)]
+    chosen = [(c, "%s %d of 5" % (side, i + 1)) for i, c in enumerate(low)]
     chosen += [(c, "requested") for c in extra if c not in low]
     pages = []
     for case, why in chosen:
@@ -666,12 +667,13 @@ def cmd_review(args):
                 page.paste(Image.fromarray(plain), (x, y + 40))
                 page.paste(Image.fromarray(over), (x + w + 5, y + 40))
             pages.append(page)
+    limit = 10 if args.highest else 18                                 # MB; mail limits, sent with other files
     for quality in (88, 75, 60, 45):
         buf = io.BytesIO()
         pages[0].save(buf, format="PDF", save_all=True, append_images=pages[1:], resolution=200, quality=quality)
-        if buf.tell() < 18 * 2 ** 20:                                  # stays under common mail limits
+        if buf.tell() < limit * 2 ** 20:
             break
-    path = os.path.join(run_dir, "review.pdf")
+    path = os.path.join(run_dir, "review-highest.pdf" if args.highest else "review.pdf")
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as f:
         f.write(buf.getvalue())
@@ -891,6 +893,7 @@ def main(argv=None):
     ap.add_argument("--arm", choices=sorted(AA.ARMS), default="A", help="probe and train; later steps read run.json")
     ap.add_argument("--run-id", default=None, help="default: arm<ARM>-train20-s42")
     ap.add_argument("--extra-cases", default=None, help="review: comma-separated development cases to append")
+    ap.add_argument("--highest", action="store_true", help="review: the five highest cases instead")
     ap.add_argument("--cpu", action="store_true")
     args = ap.parse_args(argv)
     if args.max_hours > 24 or args.budget_hours > 24:
