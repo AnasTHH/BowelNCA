@@ -7,7 +7,7 @@ development data, never a tuned result. Per-case output is private (D31).
 
 import numpy as np
 
-FAILURE_ANALYSIS_VERSION = "bowelnca.failure-analysis/1.4.0"
+FAILURE_ANALYSIS_VERSION = "bowelnca.failure-analysis/1.5.0"
 THRESHOLDS = (0.3, 0.4, 0.5, 0.6, 0.7)
 FAR_MM = (10.0, 20.0)
 UPPER_GI, TARGET, LOWER_GI = (1, 2), 3, tuple(range(4, 11))
@@ -187,6 +187,45 @@ def paired_difference(new, base, seed=42, draws=2000):
     return {"n": len(d), "mean": float(d.mean()), "ci95": [float(v) for v in np.percentile(means, [2.5, 97.5])],
             "median": float(np.median(d)), "min": float(d.min()), "max": float(d.max()),
             "n_better": int((d > 0).sum())}
+
+
+def brightness_stats(image, ref, pred, body, threshold, ring_voxels=8):
+    """Recall on dark and bright target voxels of one case, and how the target stands out.
+
+    ``image`` is the normalized volume (in-plane, in-plane, slice) and ``threshold`` one fixed value for all cases:
+    voxels below it are dark. ``contrast`` is the mean of the target minus the mean of the other body voxels within
+    ``ring_voxels`` in-plane steps (8 are 10 mm on the 1.25 mm grid); negative means darker than its surroundings."""
+    from scipy import ndimage as ndi
+    ref, pred, body = (np.asarray(m, dtype=bool) for m in (ref, pred, body))
+    if not ref.any():
+        raise ValueError("the case holds no target")
+    cross = np.zeros((3, 3, 1), dtype=bool)
+    cross[1, :, 0] = cross[:, 1, 0] = True
+    ring = ndi.binary_dilation(ref, structure=cross, iterations=ring_voxels) & body & ~ref
+    dark, both = ref & (image < threshold), int(pred.sum()) + int(ref.sum())
+    bright = ref & ~dark
+    return {"dark_share": float(dark.sum() / ref.sum()),
+            "recall_dark": _ratio(int((pred & dark).sum()), int(dark.sum())),
+            "recall_bright": _ratio(int((pred & bright).sum()), int(bright.sum())),
+            "recall": _ratio(int((pred & ref).sum()), int(ref.sum())), "dice": 2.0 * int((pred & ref).sum()) / both,
+            "intensity": float(image[ref].mean()),
+            "contrast": float(image[ref].mean() - image[ring].mean()) if ring.any() else None}
+
+
+def brightness_summary(stats):
+    """Cohort means of ``brightness_stats``, and Dice and recall of the darker and lower-contrast half of the cases."""
+    out = {k: _mean(s[k] for s in stats) for k in ("dark_share", "recall_dark", "recall_bright", "recall", "dice")}
+    for key in ("intensity", "contrast"):
+        rows = sorted((s for s in stats if s[key] is not None), key=lambda s: s[key])
+        half, v = len(rows) // 2, [s[key] for s in rows]
+        if half < 1:
+            continue
+        out[key] = {"min_median_max": [v[0], float(np.median(v)), v[-1]]}
+        for name, part in (("low_half", rows[:half]), ("high_half", rows[-half:])):
+            out[key][name] = {m: _mean(s[m] for s in part) for m in ("dice", "recall")}
+        if len(rows) > 2 and np.std(v) > 0 and np.std([s["dice"] for s in rows]) > 0:
+            out[key]["corr_with_dice"] = float(np.corrcoef(v, [s["dice"] for s in rows])[0, 1])
+    return out
 
 
 def coronal_view(volume, axes):

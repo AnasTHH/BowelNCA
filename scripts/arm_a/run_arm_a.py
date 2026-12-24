@@ -19,6 +19,7 @@ Subcommands, run in this order (each writes only under --work, never into Git):
   shift       tests whether the position on the slice grid loses the back of the volume
   isolated    private CSV and PDF of isolated small-bowel labels; edits nothing
   compare     paired per-case differences between --run-id and --baseline, after analyze of both
+  brightness  recall on dark and bright bowel, alone or paired with --baseline, after analyze
 
 Stdout carries only aggregate lines (counts, shapes, timings, summary
 statistics). Per-case results, which name case IDs, go to private files under
@@ -181,20 +182,23 @@ def cmd_context(args):
         len(cases), len(cases), [round(float(v), 4) for v in counts / counts.sum()]))
 
 
-def load_set(args, cases, arm="A"):
+def load_set(args, cases, arm="A", clahe=False):
+    """Stored cases; ``clahe`` adds the contrast step of D37 to the image the model sees."""
     out = []
     for case in cases:
         z = np.load(os.path.join(args.work, "derived", case + ".npz"))
         lab = z["label"] if arm == "A" else np.load(os.path.join(args.work, "derived-armd", case + ".npz"))["label"]
-        out.append({"case": case, "image": z["image"], "label": lab, "valid": z["valid"],
+        img = AA.clahe_inplane(z["image"], z["valid"]) if clahe else z["image"]
+        out.append({"case": case, "image": img, "label": lab, "valid": z["valid"],
                     "affine": z["affine"]})
     return out
 
 
-def run_arm(run_dir):
-    """The arm a run was trained as, from its own record."""
+def run_config(run_dir):
+    """What a run was trained as, from its own record: arm, total channels and whether the input had CLAHE."""
     with open(os.path.join(run_dir, "run.json")) as f:
-        return json.load(f)["arm"]
+        rec = json.load(f)
+    return rec["arm"], rec["model_config"]["model.channel_n"], bool(rec.get("clahe"))
 
 
 def predict(torch, dev, model, item, arm):
@@ -218,13 +222,14 @@ def to_original(prob, item, tgt, arm):
     return INV.map_arm_d_prediction(prob, src, tgt, outside="fill", fill=(1.0, 0.0, 0.0, 0.0))
 
 
-def setup(args, shape, arm="A"):
+def setup(args, shape, arm="A", channels=None):
     import torch
     random.seed(SEED)
     np.random.seed(SEED)
     torch.manual_seed(SEED)
     dev = "cuda" if torch.cuda.is_available() and not args.cpu else "cpu"
-    cfg = AA.model_config(shape, dev, patch_inplane=args.patch_inplane, patch_z=args.patch_z, arm=arm)
+    cfg = AA.model_config(shape, dev, patch_inplane=args.patch_inplane, patch_z=args.patch_z, arm=arm,
+                          channels=channels)
     if arm == "D":                                     # upstream has no exclusive-class loss
         cfg["trainer.losses"], cfg["trainer.losses.parameters"] = ["bowelnca.arm_a.arm_d_loss"], [{}]
         cfg["trainer.loss_weights"] = [1.0]
@@ -286,8 +291,8 @@ def cmd_probe(args):
     with open(os.path.join(args.work, "model_shape.json")) as f:
         shape = tuple(json.load(f)["model_shape"])
     parts = load_partitions(args.partitions)
-    data = load_set(args, parts["partitions"]["train20"], args.arm)
-    torch, dev, cfg, model, loss_f = setup(args, shape, args.arm)
+    data = load_set(args, parts["partitions"]["train20"], args.arm, args.clahe)
+    torch, dev, cfg, model, loss_f = setup(args, shape, args.arm, args.channels)
     opt = torch.optim.Adam(model.parameters(), lr=AA.UPSTREAM_DEFAULTS["lr"],
                            betas=AA.UPSTREAM_DEFAULTS["betas"])
     rng = np.random.default_rng(SEED)
@@ -337,7 +342,7 @@ def cmd_probe(args):
                                    args.batch_size)
     rec = {"time": now(), "arm": args.arm, "model_shape": list(shape), "batch_size": args.batch_size,
            "patch": [args.patch_inplane, args.patch_z], "steps": args.steps,
-           "slice_shift": args.slice_shift,
+           "slice_shift": args.slice_shift, "clahe": args.clahe, "channels": args.channels,
            "seconds_per_step_median": sps, "loop_seconds_per_step": pace, "workers": args.workers,
            "first_step_seconds": times[0],
            "inference_seconds_full_volume": infer, "peak_gpu_mem_gib": peak,
@@ -360,8 +365,8 @@ def cmd_train(args):
         shape = tuple(json.load(f)["model_shape"])
     parts = load_partitions(args.partitions)
     cases = parts["partitions"][args.partition]
-    data = load_set(args, cases, args.arm)
-    torch, dev, cfg, model, loss_f = setup(args, shape, args.arm)
+    data = load_set(args, cases, args.arm, args.clahe)
+    torch, dev, cfg, model, loss_f = setup(args, shape, args.arm, args.channels)
     d = AA.UPSTREAM_DEFAULTS
     opt = torch.optim.Adam(model.parameters(), lr=d["lr"], betas=d["betas"])
     sched = torch.optim.lr_scheduler.ExponentialLR(opt, gamma=d["lr_gamma_per_epoch"])
@@ -370,8 +375,8 @@ def cmd_train(args):
     ckpt = os.path.join(run_dir, "checkpoint.pt")
     start_epoch, log, masked = 0, [], args.slice_shift > 0
     if os.path.exists(ckpt):
-        if run_arm(run_dir) != args.arm:
-            sys.exit("refused: this run was started as another arm")
+        if run_config(run_dir) != (args.arm, args.channels, args.clahe):
+            sys.exit("refused: this run was started with another arm, channel count or contrast setting")
         with open(os.path.join(run_dir, "run.json")) as f:
             if json.load(f).get("slice_shift", 0) != args.slice_shift:
                 sys.exit("refused: this run was started with another slice shift")
@@ -393,6 +398,8 @@ def cmd_train(args):
             "upstream_defaults": {k: (list(v) if isinstance(v, tuple) else v) for k, v in d.items()},
             "augmentation": {k: (list(v) if isinstance(v, tuple) else v) for k, v in AA.AUGMENTATION.items()},
             "slice_shift": args.slice_shift, "padded_slices_in_loss": not masked,
+            "clahe": AA.CLAHE if args.clahe else None,
+            "parameters": int(sum(p.numel() for p in model.parameters())),
             "split_manifest_sha256": parts.get("split_manifest_sha256"),
             "partitions_sha256": sha256_file(args.partitions),
             "preprocess": PP.PREPROCESS_VERSION, "arm_a": AA.ARM_A_VERSION,
@@ -411,6 +418,9 @@ def cmd_train(args):
             ok += [not AA.crops_target(item["label"], AA.shift_slices(item["label"], s)) for s in span]
         print("SLICE_SHIFT: range +/-%d, padded slices left out of the loss, %.3f of case and shift pairs keep "
               "95 %% of the target" % (args.slice_shift, float(np.mean(ok))), flush=True)
+    print("INPUT: arm %s, %d channels (%d hidden), %d parameters, CLAHE %s" % (
+        args.arm, args.channels, args.channels - 1 - AA.ARMS[args.arm], sum(p.numel() for p in model.parameters()),
+        json.dumps(AA.CLAHE) if args.clahe else "off"), flush=True)
     pool = ThreadPoolExecutor(args.workers)
     for epoch in range(start_epoch, args.epochs):
         ep_losses = []
@@ -452,13 +462,13 @@ def cmd_evaluate(args):
     parts = load_partitions(args.partitions)
     cases = parts["partitions"][args.partition]
     run_dir = os.path.join(args.work, "runs", args.run_id)
-    arm = run_arm(run_dir)
-    torch, dev, cfg, model, _ = setup(args, shape, arm)
+    arm, channels, clahe = run_config(run_dir)
+    torch, dev, cfg, model, _ = setup(args, shape, arm, channels)
     model.load_state_dict(torch.load(os.path.join(run_dir, "final_ema.pt"), map_location=dev))
     model.eval()
     policy = INV.ThresholdPolicy()
     results, times, t0 = [], [], time.time()
-    for item in load_set(args, cases):
+    for item in load_set(args, cases, clahe=clahe):
         t = time.time()
         prob = predict(torch, dev, model, item, arm)
         times.append(time.time() - t)
@@ -503,8 +513,8 @@ def cmd_analyze(args):
     out_path = os.path.join(run_dir, "failure-analysis.json")
     if os.path.exists(out_path):
         sys.exit("refused: the failure analysis already exists for this run")
-    arm = run_arm(run_dir)
-    torch, dev, cfg, model, _ = setup(args, shape, arm)
+    arm, channels, clahe = run_config(run_dir)
+    torch, dev, cfg, model, _ = setup(args, shape, arm, channels)
     log = torch.load(os.path.join(run_dir, "checkpoint.pt"), map_location="cpu")["log"]
     model.load_state_dict(torch.load(os.path.join(run_dir, "final_ema.pt"), map_location=dev))
     model.eval()
@@ -515,7 +525,7 @@ def cmd_analyze(args):
         sys.exit("refused: train20 and selection30 overlap")
     for name in ("selection30", "train20"):
         stats, spacings = [], []
-        for item in load_set(args, parts[name]):
+        for item in load_set(args, parts[name], clahe=clahe):
             prob = predict(torch, dev, model, item, arm)
             np.savez_compressed(os.path.join(pred_dir, item["case"] + ".npz"),
                                 pred=prob > policy.threshold if arm == "A" else np.argmax(prob, axis=0) == 1)
@@ -663,6 +673,37 @@ def cmd_compare(args):
     print("COMPARE:", json.dumps(_rounded(report)))
 
 
+def cmd_brightness(args):
+    """Recall on dark and bright bowel (Selection30, model grid), alone or paired with --baseline.
+
+    Brightness always comes from the stored image without CLAHE, so both runs are split at the same voxels. The
+    limit between dark and bright is the median target voxel of train20, which no Selection30 case influences."""
+    from bowelnca import failure_analysis as FA
+    parts = load_partitions(args.partitions)["partitions"]
+    limit = float(np.median(np.concatenate([i["image"][i["label"] > 0] for i in load_set(args, parts["train20"])])))
+    n4 = 0
+    for case in parts["development50"]:
+        with np.load(os.path.join(args.work, "derived", case + ".npz")) as z:
+            n4 += json.loads(str(z["history"])).get("n4") is not None
+    report = {"n4_applied": "%d of %d" % (n4, len(parts["development50"])), "dark_below": limit}
+    runs = [args.run_id] + ([args.baseline] if args.baseline else [])
+    stats = {run: [] for run in runs}
+    for case in parts["selection30"]:
+        item = load_set(args, [case])[0]
+        with np.load(os.path.join(args.work, "derived", case + ".npz")) as z:
+            body = z["body"] > 0
+        for run in runs:
+            pred = load_prediction(os.path.join(args.work, "runs", run), item)
+            stats[run].append(FA.brightness_stats(item["image"], item["label"] > 0, pred, body, limit))
+    for run in runs:
+        report[run] = FA.brightness_summary(stats[run])
+    if args.baseline:
+        for key in ("recall_dark", "recall_bright"):
+            pairs = [(a[key], b[key]) for a, b in zip(*(stats[r] for r in runs)) if None not in (a[key], b[key])]
+            report["paired_" + key] = FA.paired_difference(*zip(*pairs))
+    print("BRIGHTNESS:", json.dumps(_rounded(report)))
+
+
 def cmd_review(args):
     """Review PDF for the scientific lead: the five lowest (or --highest) Selection30 cases, then --extra-cases.
 
@@ -773,13 +814,13 @@ def cmd_shift(args):
     run_dir = os.path.join(args.work, "runs", args.run_id)
     with open(os.path.join(args.work, "model_shape.json")) as f:
         shape = tuple(json.load(f)["model_shape"])
-    arm = run_arm(run_dir)
-    torch, dev, cfg, model, _ = setup(args, shape, arm)
+    arm, channels, clahe = run_config(run_dir)
+    torch, dev, cfg, model, _ = setup(args, shape, arm, channels)
     model.load_state_dict(torch.load(os.path.join(run_dir, "final_ema.pt"), map_location=dev))
     model.eval()
     report = {"run": args.run_id}
     for name in ("train20", "selection30"):
-        items, starts = load_set(args, parts[name]), []
+        items, starts = load_set(args, parts[name], clahe=clahe), []
         for item in items:
             held = np.flatnonzero((item["label"] > 0).any(axis=(0, 1)))
             starts.append((int(np.linspace(held[0], held[-1] + 1, 4).round()[2]), int(held[-1]) - 4))
@@ -915,7 +956,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("command", choices=["shape", "preprocess", "probe", "train", "evaluate", "analyze",
                                         "overlays", "axes", "regions", "review", "context",
-                                        "slices", "shift", "isolated", "compare"])
+                                        "slices", "shift", "isolated", "compare", "brightness"])
     ap.add_argument("--data", default="/data/bowelnca/datasets/dev-1")
     ap.add_argument("--partitions", default="/data/bowelnca/datasets/partitions/dev_partitions.json")
     ap.add_argument("--work", required=True, help="private work directory (derived data, runs)")
@@ -935,7 +976,10 @@ def main(argv=None):
     ap.add_argument("--arm", choices=sorted(AA.ARMS), default="A", help="probe and train; later steps read run.json")
     ap.add_argument("--slice-shift", type=int, default=0,
                     help="probe and train: random shift of up to this many whole slices (D36 fixes 3)")
-    ap.add_argument("--baseline", default=None, help="compare: the run to subtract")
+    ap.add_argument("--clahe", action="store_true", help="probe and train: the fixed in-plane contrast step (D37)")
+    ap.add_argument("--channels", type=int, default=AA.UPSTREAM_DEFAULTS["channel_n"],
+                    help="probe and train: total channels (D38 uses 19 for Arm D)")
+    ap.add_argument("--baseline", default=None, help="compare and brightness: the run to subtract")
     ap.add_argument("--run-id", default=None, help="default: arm<ARM>-train20-s42")
     ap.add_argument("--extra-cases", default=None, help="review: comma-separated development cases to append")
     ap.add_argument("--highest", action="store_true", help="review: the five highest cases instead")
@@ -957,7 +1001,8 @@ def main(argv=None):
      "evaluate": cmd_evaluate, "analyze": cmd_analyze, "overlays": cmd_overlays,
      "axes": cmd_axes, "regions": cmd_regions, "review": cmd_review,
      "context": cmd_context,
-     "slices": cmd_slices, "shift": cmd_shift, "isolated": cmd_isolated, "compare": cmd_compare}[args.command](args)
+     "slices": cmd_slices, "shift": cmd_shift, "isolated": cmd_isolated, "compare": cmd_compare,
+     "brightness": cmd_brightness}[args.command](args)
 
 
 if __name__ == "__main__":

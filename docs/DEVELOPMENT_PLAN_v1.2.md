@@ -105,6 +105,7 @@ Implement as a versioned, tested, deterministic pipeline with zero dependency on
 3. Resample **in-plane to 1.25 mm**, retaining the original approximately 4.8-mm through-plane spacing unless separately amended. Use linear interpolation for intensities and nearest-neighbor for labels.
 4. Produce an image-derived provisional foreground mask, run N4 bias-field correction with fixed documented settings, derive/refine a body mask, and preserve all transform metadata.
 5. Clip body-foreground MRI intensities to per-volume 1st and 99th percentiles; normalize to [0,1]. Handle empty or uniform volumes explicitly.
+   - **Amendment D37 (24 Dec 2026):** one development run adds mild in-plane CLAHE after this step, with fixed settings and still one input channel; see `docs/DECISIONS.md`.
 6. Crop around the body bounding box; pad in-plane dimensions to a multiple of 16 and z to 32 only when the chosen OctreeNCA hierarchy actually supports this. Validate stride/level shapes, padded-voxel loss masking and memory on Xavier. Never assume model layout from prostate filenames alone.
 7. Cache preprocessed **MRI, label, body mask, spacing, affine, transform history and validity mask** in derived storage; cache *static* inputs only. Recompute Hessian features after per-sample augmentation.
 8. Provide tested inverse transforms to the original patient image grid for final 3D patient-level metrics. Confirm label interpolation stays nearest-neighbor for ground-truth categorical labels. Predictions follow D28: probability maps are interpolated **linearly** back to the original acquisition grid before discretization; Arms A and B use a binary threshold on the original grid (default 0.5 unless development data justify otherwise); Arm D interpolates its class probability maps and takes the argmax on the original grid; nnU-Net is evaluated with the equivalent procedure after its actual export behaviour is verified, not assumed; the threshold and evaluation policy are frozen before final testing; ground-truth categorical labels continue to use nearest-neighbour interpolation.
@@ -125,6 +126,8 @@ Until licensing is resolved, reference the upstream project as a separate checko
 | A | 1: MRI | Binary jejunum-ileum vs background | Dice + BCE | **Mandatory control**, primary comparator at n=40 |
 | B | 4: MRI + tubeness + blobness + dominant scale | Binary jejunum-ileum vs background | Dice + BCE | **Primary proposed method**, B-A at n=40 |
 | D | Same 4 features as B | Four-class contextual labels, but score jejunum-ileum only | Dice + cross entropy | Secondary/exploratory anatomical-context arm |
+
+**Amendments D35 and D38 (22 and 24 Dec 2026):** the development runs of Arm D use the image channel alone, and the rerun with slice shifts uses 19 total channels so that it keeps the 14 hidden channels of Arm A; see `docs/DECISIONS.md`.
 
 Compare A/B with matched patient splits, seed indices, training schedule, patch sizes, optimizer, augmentation distribution, update steps, postprocessing, threshold-selection policy and metric code. Changes necessitated by input width must be reported, along with actual parameter counts. B vs D alters output and supervision and therefore cannot be described as a feature-only ablation.
 

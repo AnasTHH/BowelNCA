@@ -159,3 +159,42 @@ def test_target_loss_check_ignores_context_classes():
     kept = lab.copy()
     kept[1] = 0
     assert not AA.crops_target(lab, kept) and AA.crops_target(lab, np.where(lab == 1, 0, lab))
+
+
+def test_channel_count_keeps_the_hidden_state_comparable():
+    a, d = AA.model_config((336, 368, 32), "cpu"), AA.model_config((336, 368, 32), "cpu", arm="D", channels=19)
+    hidden = [c["model.channel_n"] - c["model.input_channels"] - c["model.output_channels"] for c in (a, d)]
+    assert hidden == [14, 14]                                       # D38
+    with pytest.raises(AA.ArmAError):
+        AA.model_config((336, 368, 32), "cpu", arm="D", channels=5)
+
+
+def test_clahe_raises_local_contrast_inside_each_slice_only():
+    pytest.importorskip("skimage")
+    rng = np.random.default_rng(0)
+    img = np.zeros((96, 96, 8), dtype=np.float32)
+    img[8:88, 4:92, 1:7] = np.clip(rng.normal(0.25, 0.01, (80, 88, 6)), 0, 1)
+    img[30:40, 30:40, 1:7] += 0.05                                  # a faint structure in dark tissue
+    img[60:70, 60:70, 1:7] = 1.0
+    valid = np.zeros(img.shape, dtype=np.uint8)
+    valid[8:88, 4:92, 1:7] = 1
+    before = img.copy()
+    out = AA.clahe_inplane(img, valid)
+    assert out.dtype == np.float32 and out.shape == img.shape and np.array_equal(img, before)
+    assert out.min() >= 0 and out.max() <= 1 and not out[valid == 0].any()
+
+    def gap(v):
+        return v[32:38, 32:38, 2].mean() - v[32:38, 44:50, 2].mean()
+    def gap3(v):
+        return v[32:38, 32:38, 3].mean() - v[32:38, 44:50, 3].mean()
+    assert 1.2 * gap(img) < gap(out) < 4 * gap(img)                 # stronger, but limited
+    other = img.copy()
+    other[10:20, 10:20, 3] = 0.6                                    # changing one slice leaves the others alone
+    new = AA.clahe_inplane(other, valid)
+    assert np.allclose(np.delete(new, 3, axis=2), np.delete(out, 3, axis=2), atol=0.02)
+    assert np.abs(new[..., 3] - out[..., 3]).max() > 0.1
+    flat = np.where(valid > 0, 0.5, 0).astype(np.float32)           # one busy slice between flat ones
+    flat[..., 3] = img[..., 3]
+    assert abs(gap3(AA.clahe_inplane(flat, valid)) - gap3(out)) < 0.02
+    with pytest.raises(AA.ArmAError):
+        AA.clahe_inplane(img, np.zeros_like(valid))

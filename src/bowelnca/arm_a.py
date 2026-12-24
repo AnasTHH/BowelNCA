@@ -34,7 +34,7 @@ import os
 import sys
 import types
 
-ARM_A_VERSION = "bowelnca.arm_a/1.3.0"
+ARM_A_VERSION = "bowelnca.arm_a/1.4.0"
 UPSTREAM_COMMIT = "0131eeb7282dd07651a59f336deaeddfbb1b53b7"
 
 UPSTREAM_DEFAULTS = {
@@ -56,6 +56,9 @@ UPSTREAM_DEFAULTS = {
 #: Plan v1.2 section 5.4 (in-plane only; no flips).
 AUGMENTATION = {"rotation_deg": 10.0, "scale": (0.9, 1.1), "gamma": (0.8, 1.25), "noise_sd": 0.02,
                 "p_intensity": 0.5}
+
+#: Contrast step of D37, fixed on 24 Dec 2026 before training: scikit-image's default clip limit and tile share.
+CLAHE = {"clip_limit": 0.01, "tiles_per_side": 8, "nbins": 256}
 
 STUBBED_MODULES = (
     "torchio", "torchvision", "torchvision.transforms", "torchvision.transforms.functional",
@@ -113,9 +116,12 @@ def hierarchy(model_shape, steps=None, levels=5, patch_inplane=None, patch_z=Non
 ARMS = {"A": 1, "D": 4}          # output channels: binary sigmoid, or the four softmax classes of plan 3.1
 
 
-def model_config(model_shape, device, steps=None, patch_inplane=None, patch_z=None, arm="A"):
+def model_config(model_shape, device, steps=None, patch_inplane=None, patch_z=None, arm="A", channels=None):
     if arm not in ARMS:
         raise ArmAError("arm must be A or D")
+    channels = UPSTREAM_DEFAULTS["channel_n"] if channels is None else int(channels)
+    if channels < 2 + ARMS[arm]:
+        raise ArmAError("too few channels for the image, the outputs and a hidden state")
     res, patches = hierarchy(model_shape, steps, patch_inplane=patch_inplane, patch_z=patch_z)
     d = UPSTREAM_DEFAULTS
     return {
@@ -124,7 +130,7 @@ def model_config(model_shape, device, steps=None, patch_inplane=None, patch_z=No
         "performance.inplace_operations": True,
         "model.input_channels": 1,
         "model.output_channels": ARMS[arm],
-        "model.channel_n": d["channel_n"],
+        "model.channel_n": channels,
         "model.hidden_size": d["hidden_size"],
         "model.fire_rate": d["fire_rate"],
         "model.kernel_size": [3] * len(res),
@@ -290,6 +296,33 @@ def load_upstream(root):
     model_mod = importlib.import_module("src.models.Model_OctreeNCA_3d_patching2")
     loss_mod = importlib.import_module("src.losses.WeightedLosses")
     return model_mod.OctreeNCA3DPatch2, loss_mod.WeightedLosses
+
+
+# --------------------------------------------------------------------------
+# Input contrast (D37)
+# --------------------------------------------------------------------------
+
+def clahe_inplane(image, valid):
+    """Mild CLAHE inside each slice of a normalized ``(h, w, slice)`` volume (D37); padding stays zero.
+
+    A call per slice would also stretch every slice to its own minimum and maximum, so the volume goes in at once
+    with tiles one slice deep. At that depth scikit-image (0.21) maps slice k with the histograms of slice k - 1;
+    every slice is therefore entered twice and the second copy kept. Tiles are an eighth of the model grid, so they
+    have the same physical size in every case. Uses no label."""
+    import numpy as np
+    from skimage import exposure
+    held = [np.flatnonzero((valid > 0).any(axis=tuple(a for a in range(3) if a != k))) for k in range(3)]
+    if any(len(h) == 0 for h in held):
+        raise ArmAError("the volume holds no image data")
+    box = tuple(slice(int(h[0]), int(h[-1]) + 1) for h in held)
+    if not (valid[box] > 0).all():
+        raise ArmAError("the image data do not fill one box")
+    kernel = tuple(int(n) // CLAHE["tiles_per_side"] for n in image.shape[:2]) + (1,)
+    out = np.zeros_like(image, dtype=np.float32)
+    twice = np.repeat(np.clip(image[box], 0.0, 1.0).astype(np.float32), 2, axis=2)
+    out[box] = exposure.equalize_adapthist(twice, kernel_size=kernel, clip_limit=CLAHE["clip_limit"],
+                                           nbins=CLAHE["nbins"])[..., 1::2]
+    return out
 
 
 # --------------------------------------------------------------------------

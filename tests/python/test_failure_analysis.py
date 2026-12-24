@@ -162,3 +162,23 @@ def test_paired_difference_uses_the_cases_as_pairs():
     for bad in (([0.5], [0.4]), ([0.5, np.nan], [0.4, 0.4])):
         with pytest.raises(ValueError):
             FA.paired_difference(*bad)
+
+
+def test_brightness_splits_recall_at_one_fixed_limit():
+    pytest.importorskip("scipy")
+    img = np.full((20, 20, 3), 0.5)
+    ref, pred, body = (np.zeros(img.shape, dtype=bool) for _ in range(3))
+    body[1:19, 1:19] = True
+    ref[4:8, 4:8, 1] = True
+    img[4:6, 4:8, 1], img[6:8, 4:8, 1] = 0.2, 0.8                   # 8 dark and 8 bright voxels
+    pred[5:8, 4:8, 1] = True                                        # finds 4 dark and all bright ones
+    s = FA.brightness_stats(img, ref, pred, body, 0.4, ring_voxels=2)
+    assert (s["dark_share"], s["recall_dark"], s["recall_bright"], s["recall"]) == (0.5, 0.5, 1.0, 0.75)
+    assert abs(s["contrast"]) < 1e-9 and abs(s["intensity"] - 0.5) < 1e-9
+    t = FA.brightness_stats(np.where(ref, 0.3, 0.5), ref, ref, body, 0.4, ring_voxels=2)
+    assert abs(t["contrast"] + 0.2) < 1e-9 and t["recall_bright"] is None
+    out = FA.brightness_summary([s, t])
+    assert out["recall_bright"] == 1.0 and out["recall_dark"] == 0.75
+    assert out["intensity"]["low_half"]["dice"] == 1.0 and out["intensity"]["high_half"]["recall"] == 0.75
+    with pytest.raises(ValueError):
+        FA.brightness_stats(img, np.zeros_like(ref), pred, body, 0.4)
