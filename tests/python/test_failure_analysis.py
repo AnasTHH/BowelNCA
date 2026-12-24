@@ -176,7 +176,7 @@ def test_brightness_splits_recall_at_one_fixed_limit():
     assert (s["dark_share"], s["recall_dark"], s["recall_bright"], s["recall"]) == (0.5, 0.5, 1.0, 0.75)
     assert abs(s["contrast"]) < 1e-9 and abs(s["intensity"] - 0.5) < 1e-9
     t = FA.brightness_stats(np.where(ref, 0.3, 0.5), ref, ref, body, 0.4, ring_voxels=2)
-    assert abs(t["contrast"] + 0.2) < 1e-9 and t["recall_bright"] is None
+    assert abs(t["contrast"] + 0.2) < 1e-9 and abs(t["separation"] - 0.2) < 1e-9 and t["recall_bright"] is None
     out = FA.brightness_summary([s, t])
     assert out["recall_bright"] == 1.0 and out["recall_dark"] == 0.75
     assert out["intensity"]["low_half"]["dice"] == 1.0 and out["intensity"]["high_half"]["recall"] == 0.75
