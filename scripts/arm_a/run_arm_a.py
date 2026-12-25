@@ -48,6 +48,7 @@ from bowelnca import arm_a as AA  # noqa: E402
 from bowelnca import preprocess as PP  # noqa: E402
 
 SEED = 42
+V2_NETS = ("v2", "unet")       # networks of D39, trained by run_v2.py; the steps after training handle them here
 # HD95 stays the exact brute force of bowelnca.metrics (D33); only its runaway guard is raised. Full-resolution
 # bowel surfaces exceed the 250e6 default (about 3e9 pairs per direction), and memory stays bounded by its tiles.
 EVAL_MAX_PAIRS = 100_000_000_000
@@ -187,7 +188,7 @@ def load_set(args, cases, arm="A", clahe=False):
     out = []
     for case in cases:
         z = np.load(os.path.join(args.work, "derived", case + ".npz"))
-        lab = z["label"] if arm == "A" else np.load(os.path.join(args.work, "derived-armd", case + ".npz"))["label"]
+        lab = z["label"] if arm != "D" else np.load(os.path.join(args.work, "derived-armd", case + ".npz"))["label"]
         img = AA.clahe_inplane(z["image"], z["valid"]) if clahe else z["image"]
         out.append({"case": case, "image": img, "label": lab, "valid": z["valid"],
                     "affine": z["affine"]})
@@ -198,15 +199,17 @@ def run_config(run_dir):
     """What a run was trained as, from its own record: arm, total channels and whether the input had CLAHE."""
     with open(os.path.join(run_dir, "run.json")) as f:
         rec = json.load(f)
+    if rec["arm"] in V2_NETS:
+        return rec["arm"], None, False
     return rec["arm"], rec["model_config"]["model.channel_n"], bool(rec.get("clahe"))
 
 
 def predict(torch, dev, model, item, arm):
-    """Probabilities on the model grid: ``(h, w, d)`` for Arm A, ``(4, h, w, d)`` for Arm D; padding is background."""
+    """Probabilities on the model grid: ``(h, w, d)``, or ``(4, h, w, d)`` for Arm D; padding is background."""
     x = torch.from_numpy(np.ascontiguousarray(item["image"]))[None, ..., None].to(dev)
     with torch.no_grad():
         logits = model(x)["logits"][0]
-        if arm == "A":
+        if arm != "D":
             return torch.sigmoid(logits)[..., 0].float().cpu().numpy().astype(np.float64) * (item["valid"] > 0)
         prob = torch.softmax(logits.float(), dim=-1).cpu().numpy().astype(np.float64)
     prob[item["valid"] == 0] = (1.0, 0.0, 0.0, 0.0)
@@ -214,10 +217,10 @@ def predict(torch, dev, model, item, arm):
 
 
 def to_original(prob, item, tgt, arm):
-    """D28: probabilities mapped linearly to the original grid, then threshold (Arm A) or argmax (Arm D)."""
+    """D28: probabilities mapped linearly to the original grid, then threshold, or argmax for Arm D."""
     from bowelnca import inverse as INV
     src = INV.Grid(tuple(prob.shape[-3:]), item["affine"])
-    if arm == "A":
+    if arm != "D":
         return INV.map_binary_prediction(prob, src, tgt, policy=INV.ThresholdPolicy(), outside="fill", fill=0.0)
     return INV.map_arm_d_prediction(prob, src, tgt, outside="fill", fill=(1.0, 0.0, 0.0, 0.0))
 
@@ -228,6 +231,9 @@ def setup(args, shape, arm="A", channels=None):
     np.random.seed(SEED)
     torch.manual_seed(SEED)
     dev = "cuda" if torch.cuda.is_available() and not args.cpu else "cpu"
+    if arm in V2_NETS:
+        from bowelnca import nets_v2
+        return torch, dev, None, nets_v2.build(arm).to(dev), None
     cfg = AA.model_config(shape, dev, patch_inplane=args.patch_inplane, patch_z=args.patch_z, arm=arm,
                           channels=channels)
     if arm == "D":                                     # upstream has no exclusive-class loss
@@ -235,7 +241,7 @@ def setup(args, shape, arm="A", channels=None):
         cfg["trainer.loss_weights"] = [1.0]
     Model, Loss = AA.load_upstream(args.upstream)
     model = Model(cfg).to(dev)
-    loss_f = Loss(cfg) if arm == "A" else AA.arm_d_loss
+    loss_f = Loss(cfg) if arm != "D" else AA.arm_d_loss
     return torch, dev, cfg, model, loss_f
 
 
@@ -493,7 +499,7 @@ def cmd_evaluate(args):
            "hd95_median_mm": summary.hd95_statistics.median if hasattr(summary.hd95_statistics, "median") else None,
            "n_empty_prediction": summary.n_empty_prediction,
            "inference_seconds_median": float(np.median(times)), "arm": arm,
-           "threshold_policy": policy.as_dict() if arm == "A" else "argmax"}
+           "threshold_policy": policy.as_dict() if arm != "D" else "argmax"}
     write_private_json(os.path.join(run_dir, "eval-%s.json" % args.partition), {
         "aggregate": agg, "time": now(), "hd95_max_pairs": EVAL_MAX_PAIRS,
         "code_head": git_head(os.path.dirname(os.path.dirname(HERE))),
@@ -528,14 +534,14 @@ def cmd_analyze(args):
         for item in load_set(args, parts[name], clahe=clahe):
             prob = predict(torch, dev, model, item, arm)
             np.savez_compressed(os.path.join(pred_dir, item["case"] + ".npz"),
-                                pred=prob > policy.threshold if arm == "A" else np.argmax(prob, axis=0) == 1)
+                                pred=prob > policy.threshold if arm != "D" else np.argmax(prob, axis=0) == 1)
             _, lp = case_paths(args, item["case"])
             lab, aff = load_original(lp, True)
             mapped = to_original(prob, item, INV.Grid(tuple(lab.shape), aff), arm)
-            full = mapped.probabilities if arm == "A" else mapped.probabilities[1]
+            full = mapped.probabilities if arm != "D" else mapped.probabilities[1]
             spacing = tuple(float(v) for v in np.linalg.norm(aff[:3, :3], axis=0))
             stats.append(FA.case_stats(full, lab, spacing, int(np.argmax(spacing)), policy.threshold,
-                                       None if arm == "A" else mapped.classes))
+                                       None if arm != "D" else mapped.classes))
             spacings.append(round(min(spacing), 2))
             print("ANALYZE_PROGRESS: %s %d/%d" % (name, len(stats), len(parts[name])), flush=True)
         report[name] = FA.aggregate(stats)
@@ -834,7 +840,7 @@ def cmd_shift(args):
                     moved[key] = np.zeros_like(item[key])
                     moved[key][..., :shape[2] - s] = item[key][..., s:]
                 prob = predict(torch, dev, model, moved, arm)
-                hit = prob > 0.5 if arm == "A" else np.argmax(prob, axis=0) == 1
+                hit = prob > 0.5 if arm != "D" else np.argmax(prob, axis=0) == 1
                 pred = np.zeros_like(ref)
                 pred[..., s:] = hit[..., :shape[2] - s]
                 p, r = pred[..., start:], ref[..., start:]

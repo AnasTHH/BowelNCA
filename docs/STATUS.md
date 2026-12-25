@@ -3,17 +3,17 @@ project: BowelNCA
 summary: Feature-augmented OctreeNCA for jejunum-ileum MRI segmentation (research, not clinical software).
 state: active
 health: yellow
-phase: Image-only Arm D (D35) and the Arm A rerun with slice shifts (D36) finished and reported privately; contrast test (D37) finished, Arm D with 19 channels (D38) training
-focus: Finish Arm D with 19 channels and choose the next Arm A change with the scientific lead.
+phase: Contrast test (D37) finished and dropped; image-only Arm D with 19 channels (D38) training; v2 network, U-Net yardstick and two-scan test (D39) implemented and tested on synthetic data
+focus: Find out whether the rebuilt network (D39) removes the limit of the current one.
 next:
-  - Report the contrast test (D37) privately to the scientific lead
   - Finish Arm D with 19 channels and slice shifts (D38) and compare it per case
-  - Decide the next Arm A training change with the scientific lead
+  - Time v2 on the Xavier, then run the U-Net yardstick and the two-scan test (D39)
+  - Start the full v2 run only if v2 passes the two-scan test
 blockers: []
 waiting_on: Anas (device commands, PR #33 review)
-target: explained first image-only OctreeNCA bowel result on real development data
+target: v2 network that passes the two-scan test and reaches the D39 goal on Selection30
 updated: 2026-12-25
-updated_by: Claude (D37 run finished, D38 run training; results stay private, D31)
+updated_by: Claude (D39 approved and implemented; results stay private, D31)
 ---
 
 ## Where we are

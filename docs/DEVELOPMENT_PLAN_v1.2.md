@@ -129,6 +129,8 @@ Until licensing is resolved, reference the upstream project as a separate checko
 
 **Amendments D35 and D38 (22 and 24 Dec 2026):** the development runs of Arm D use the image channel alone, and the rerun with slice shifts uses 19 total channels so that it keeps the 14 hidden channels of Arm A; see `docs/DECISIONS.md`.
 
+**Amendment D39 (25 Dec 2026):** development runs may use the rebuilt v2 network and a compact U-Net yardstick, in a fixed order with a two-scan test before the full run, and may take up to 72 hours; see `docs/DECISIONS.md`.
+
 Compare A/B with matched patient splits, seed indices, training schedule, patch sizes, optimizer, augmentation distribution, update steps, postprocessing, threshold-selection policy and metric code. Changes necessitated by input width must be reported, along with actual parameter counts. B vs D alters output and supervision and therefore cannot be described as a feature-only ablation.
 
 ### 5.3 Feature definitions

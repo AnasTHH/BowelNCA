@@ -12,8 +12,10 @@ only aggregate figures go into a report.
 | `src/bowelnca/preprocess.py` | Plan section 4 steps 1 to 7 (NumPy, SciPy; SimpleITK for N4) |
 | `src/bowelnca/arm_a.py` | Upstream model loading on Python 3.8, hierarchy, plan augmentation, EMA |
 | `scripts/arm_a/run_arm_a.py` | Runner on the Xavier: `shape`, `preprocess`, `probe`, `train`, `evaluate`, `analyze`, `overlays` |
+| `src/bowelnca/nets_v2.py` | D39: the two-way NCA ("v2"), the compact U-Net, their loss and patch rules |
+| `scripts/arm_a/run_v2.py` | D39 runner: `probe`, `plan`, `train`, `twoscan`; scoring stays in `run_arm_a.py` |
 | `src/bowelnca/failure_analysis.py` | Error decomposition and overlay drawing |
-| `tests/python/test_preprocess.py`, `tests/python/test_arm_a.py` | Synthetic tests |
+| `tests/python/test_preprocess.py`, `tests/python/test_arm_a.py`, `tests/python/test_nets_v2.py` | Synthetic tests |
 
 The upstream OctreeNCA checkout stays separate, pinned at `0131eeb` (MIT, D12/D17). Nothing is copied or patched.
 
@@ -51,6 +53,25 @@ The upstream OctreeNCA checkout stays separate, pinned at `0131eeb` (MIT, D12/D1
 | Paired comparison | `compare --baseline RUN` reports the per-case Dice difference on Selection30 (original grid) and for the front, middle and back thirds (model grid), each with a 95 % bootstrap interval over the cases (2000 draws, seed 42). The interval does not cover the randomness of training, because each arm has one seed | Scientific lead's request, 23 Dec 2026 |
 | Isolated labels | `isolated` lists label 3 components that no chain of gaps up to 10 mm joins to the largest one, and nearly filled rectangles (at least 90 % of the box, 4 voxels a side), in a private CSV and PDF. No mask is edited | Scientific lead's request, 23 Dec 2026 |
 | Run record | `run.json` per run with commits, partition and split-manifest digests, seed, environment, configuration, steps, memory and wall clock (`CLAUDE.md` rule 10). Binding to the P8 run manifest needs the split manifest, which stays off the Xavier; recorded as a follow-up | Rule 10, D31 |
+
+## v2 phase (D39)
+
+Data, seed, preprocessing, augmentation, slice shift, evaluation and the rule that padded slices stay out of the
+loss are those of Arm A with the slice shift. What D39 leaves open is fixed here, before training.
+
+| Topic | Choice | Basis |
+|---|---|---|
+| Update step | The update rules are evaluated only at the cells that the random mask (fire rate 0.5) keeps, because the others are multiplied by zero. The result is identical to updating every cell; about half of the arithmetic is saved | Tested against the dense update |
+| Memory | Gradient checkpointing at every NCA step. Prediction runs on the whole volume and evaluates 400,000 cells at a time, which does not change the result | D39 |
+| Precision | Full precision if at least 20,000 iterations then fit 95 % of 72 hours, otherwise mixed precision (float16 with loss scaling). `probe` times 100 iterations of each and `plan` applies the rule. Predictions always use full precision | D39 |
+| Iteration | v2: one volume, level 0 on one 128 x 128 patch with every slice. U-Net: two patches of 160 (left-right) x 192 (up-down) x 32. Every second patch is centred on a random target voxel, the others lie anywhere | D39 |
+| Loss | Dice + BCE per level, weights 1, 1/2, 1/4, 1/8, 1/16 divided by their sum. Coarse targets are the mask averaged over real voxels, and a coarse voxel counts by its share of real slices | D39, D36 |
+| Optimizer | AdamW, 1e-3 to 1e-5 (cosine per iteration), weight decay 1e-5, gradient norm clipped at 1.0 | D39 |
+| Weight averaging | v1 averages over 100 of its 2,000 epochs, 5 % of the run. The new runs keep that share, updated at every iteration. A fixed 0.99 per epoch would leave a large part of the starting weights in the average of the short two-scan test | Upstream default, rescaled |
+| U-Net length | 20,000 iterations of two patches: 2,000 passes over `train20`, as v1 | Same number of passes |
+| U-Net prediction | Sliding window of the training patch size with half overlap and Gaussian weights, because instance normalization depends on the size of what it sees | nnU-Net default |
+| Two-scan test | Lowest-numbered `train20` case of each in-plane spacing group; no augmentation; Dice at 0.5 on the 1.25 mm grid with the averaged weights, checked ten times. The test ends early when both scans reach 0.95. v2 sets its iterations to 90 % of 6 hours at the probed pace. v1 keeps its own recipe; the two scans fill the 20 places of `train20`, so its epochs and schedule do not change | D39 |
+| Resume | Every sample and every random update depends only on the iteration number, so a resumed run equals an uninterrupted one | Tested |
 
 ## Not done in the pilot (follow-ups)
 
