@@ -3,17 +3,17 @@ project: BowelNCA
 summary: Feature-augmented OctreeNCA for jejunum-ileum MRI segmentation (research, not clinical software).
 state: active
 health: yellow
-phase: Image-only Arm D (D35) and the Arm A rerun with slice shifts (D36) finished and reported privately; contrast test (D37) training, Arm D with 19 channels (D38) queued
-focus: Test whether a contrast step helps Arm A with slice shifts.
+phase: Image-only Arm D (D35) and the Arm A rerun with slice shifts (D36) finished and reported privately; contrast test (D37) finished, Arm D with 19 channels (D38) training
+focus: Finish Arm D with 19 channels and choose the next Arm A change with the scientific lead.
 next:
-  - Run Arm A with slice shifts and the contrast step (D37) and compare it per case
-  - Run Arm D with 19 channels and slice shifts (D38) and compare it per case
-  - Report both privately to the scientific lead
+  - Report the contrast test (D37) privately to the scientific lead
+  - Finish Arm D with 19 channels and slice shifts (D38) and compare it per case
+  - Decide the next Arm A training change with the scientific lead
 blockers: []
 waiting_on: Anas (device commands, PR #33 review)
 target: explained first image-only OctreeNCA bowel result on real development data
-updated: 2026-12-24
-updated_by: Claude (D37 and D38 recorded, both runs queued on the device; results stay private, D31)
+updated: 2026-12-25
+updated_by: Claude (D37 run finished, D38 run training; results stay private, D31)
 ---
 
 ## Where we are
