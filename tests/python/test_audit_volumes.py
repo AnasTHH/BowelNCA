@@ -884,3 +884,64 @@ def test_end_to_end_synthetic_audit_to_split_and_transfer(tmp_path):
     blocked = dict(audit, status=A.STATUS_BLOCKED)
     with pytest.raises(S2.ReconciliationError, match="blocked"):
         S2.build_real_split(A.audit_bytes(blocked)[0], rec, allow_synthetic_audit=True)
+
+
+def test_end_to_end_approved_merge_and_unique_image_rule(tmp_path):
+    """The real reconciliation shape: 114 pairs, one exact copy plus eleven
+    re-encoded copies (decoded-equal), no identity evidence. Under the approved
+    amendment the merged counts reproduce the report (11 groups, 12 excluded,
+    102 unique) and each unique image counts as one patient."""
+    from bowelnca import splits as P7
+    from bowelnca import stage2 as S2
+    aff = np.diag([0.78125, 0.78125, 3.0, 1.0])
+    lab = np.zeros((6, 6, 4), np.uint8)
+    lab[2:4, 2:4, 1:3] = 3
+    alt = lab.copy()
+    alt[2, 2, 1] = 0                                     # copies carry a different annotation
+    root = tmp_path / "src"
+    ints = {i: np.round(_small(i)).astype(np.int16) for i in range(1, 12)}
+    for i in range(1, 103):
+        _save(str(root / "images" / ("%d.nii.gz" % i)), ints[i] if i in ints else _small(i), aff)
+        _save(str(root / "labels" / ("%d.nii.gz" % i)), lab, aff)
+    _copy(root, 1, 103)                                  # exact copy of case 1
+    for k, src in enumerate(range(1, 12)):               # re-encoded copies 104..114 of cases 1..11
+        _save(str(root / "images" / ("%d.nii.gz" % (104 + k))), ints[src].astype(np.float32), aff)
+        _save(str(root / "labels" / ("%d.nii.gz" % (104 + k))), alt, aff)
+    arc = tmp_path / "a.zip"
+    _zip_tree(root, arc)
+    (tmp_path / "x").mkdir()
+    with open(str(arc), "rb") as f:
+        md5 = hashlib.md5(f.read()).hexdigest()
+    info = A.extract_archive(str(arc), str(tmp_path / "x"), published_md5=md5)
+    audit = A.run_audit(info.extracted_root, LAYOUT, archive=info)
+    assert audit["status"] == A.STATUS_REVIEW and audit["identity"]["status"] == "unknown"
+    assert [g["members"] for g in audit["duplicate_groups"]] == [["1", "103"]]
+    decoded = [tuple(d["cases"]) for d in audit["decoded_equal_candidates"]]
+    assert len(decoded) == 11 and ("1", "103", "104") in decoded
+    data, _ = A.audit_bytes(audit)
+    units = S2.duplicate_units(audit, decoded)
+    assert len(units) == 11 and sum(len(u["members"]) - 1 for u in units) == 12
+    exceptions = tuple(k for k in S2.REPORTED_QUANTITIES
+                       if k not in ("duplicate_image_groups", "excluded_files", "unique_images")
+                       and audit["counts_match_report"][k] is not True)
+    rec = S2.Reconciliation(
+        reference="synthetic-recon", dataset_version="synthetic-v1",
+        canonical_rule="lowest_numeric_case_id",
+        canonical_of_group={u["group_id"]: u["candidate_canonical"] for u in units},
+        in_plane_axes="RA", accepted_count_exceptions=exceptions,
+        merged_candidates=decoded, patient_rule="unique_image", amendment_reference="synthetic-amend")
+    res = S2.build_real_split(data, rec, allow_synthetic_audit=True)
+    P7.validate_split_manifest(res.manifest_bytes(), res.sidecar_bytes())
+    canonical = {r.case_id for r in res.audit.records if r.status == "canonical"}
+    assert canonical == {str(i) for i in range(1, 103)}
+    tbytes, _ = S2.build_transfer_manifest(res, data, rec, allow_synthetic_audit=True)
+    assert {f["case_id"] for f in json.loads(tbytes)["files"]} <= canonical
+    # Without the amendment the same audit is refused.
+    plain = S2.Reconciliation(
+        reference="synthetic-recon", dataset_version="synthetic-v1",
+        canonical_rule="lowest_numeric_case_id", canonical_of_group={"dup001": "1"},
+        in_plane_axes="RA", accepted_count_exceptions=("duplicate_image_groups", "excluded_files",
+                                                       "unique_images"),
+        distinct_candidates=decoded)
+    with pytest.raises(S2.ReconciliationError, match="identity"):
+        S2.build_real_split(data, plain, allow_synthetic_audit=True)

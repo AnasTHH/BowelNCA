@@ -320,6 +320,135 @@ def test_decimal_spacing_conversion():
 
 
 # --------------------------------------------------------------------------
+# Approved amendment: merged decoded-equal sets and the unique_image rule
+# --------------------------------------------------------------------------
+
+
+def make_amended_audit(n=106, decoded=(("1", "2", "3"), ("10", "11"), ("20", "21")), shape=(64, 64, 32)):
+    """Audit like the real reconciliation case: one exact pair inside a
+    decoded-equal triple, two more decoded-equal pairs, no identity evidence."""
+    grouped = {int(c) for d in decoded for c in d}
+    a = make_audit(n=n, spacing=lambda i: (1.5, 1.5, 3.0) if i in grouped
+                   else (0.78125 if i % 3 else 1.5, 0.78125 if i % 3 else 1.5, 3.0))
+    for c in a["cases"]:
+        c["patient_id"] = None
+        c["image"]["canonical_shape"] = list(shape)
+    a["identity"] = {"status": "unknown", "cases_with_patient": 0, "repeated_patient_sets": 0,
+                     "group_status": [{"group_id": "dup001", "status": "unknown"}]}
+    a["decoded_equal_candidates"] = [{"cases": list(d)} for d in decoded]
+    a["counts_match_report"] = {"image_label_pairs": True, "duplicate_image_groups": False,
+                                "excluded_files": False, "unique_images": None}
+    a["reported_counts"] = {"image_label_pairs": n, "duplicate_image_groups": 3, "excluded_files": 4,
+                            "unique_images": n - 4}
+    return a
+
+
+def AREC(**kw):
+    d = dict(canonical_of_group={"mrg001": "1", "mrg002": "10", "mrg003": "20"},
+             merged_candidates=(("1", "2", "3"), ("10", "11"), ("20", "21")),
+             patient_rule="unique_image", amendment_reference="amend-1",
+             accepted_count_exceptions=())
+    d.update(kw)
+    return REC(**d)
+
+
+def abuild(audit=None, **kw):
+    return S.build_real_split(B(audit or make_amended_audit()), AREC(**kw), allow_synthetic_audit=True)
+
+
+def test_duplicate_units_merge_exact_groups_into_decoded_sets():
+    units = S.duplicate_units(make_amended_audit(), (("3", "1", "2"), ("11", "10"), ("20", "21")))
+    assert units == [
+        {"group_id": "mrg001", "members": ["1", "2", "3"], "candidate_canonical": "1"},
+        {"group_id": "mrg002", "members": ["10", "11"], "candidate_canonical": "10"},
+        {"group_id": "mrg003", "members": ["20", "21"], "candidate_canonical": "20"}]
+    # Without merges the exact groups are unchanged.
+    assert S.duplicate_units(make_amended_audit(), ()) == [
+        {"group_id": "dup001", "members": ["1", "2"], "candidate_canonical": "1"}]
+    # A decoded set that touches no exact group, and an untouched exact group, both survive.
+    a = make_amended_audit(decoded=(("10", "11"),))
+    assert [u["group_id"] for u in S.duplicate_units(a, (("10", "11"),))] == ["dup001", "mrg001"]
+
+
+def test_amended_split_merges_aliases_and_counts_one_patient_per_image():
+    res = abuild()
+    m = json.loads(res.manifest_bytes())
+    recs = {r["case_id"]: r for r in m["records"]}
+    assert [c for c, r in sorted(recs.items()) if r["status"] == "excluded"] == ["11", "2", "21", "3"]
+    assert recs["3"]["canonical_case_id"] == "1" and recs["3"]["duplicate_group"] == "mrg001"
+    assert recs["3"]["patient_id"] == recs["1"]["patient_id"] == "img-1"
+    assert recs["50"]["patient_id"] == "img-50"
+    canonical = [r for r in recs.values() if r["status"] == "canonical"]
+    assert len(canonical) == 102 and len({r["patient_id"] for r in canonical}) == 102
+    assert m["source"]["canonical_rule"] == "lowest_numeric_case_id"
+    # No excluded alias is anywhere in a partition, and the transfer lists none of them.
+    flat = {c for part in m["partitions"].values() for c in part}
+    assert len(flat) == 102 and not flat & {"2", "3", "11", "21"}
+    data, _ = S.build_transfer_manifest(res, B(make_amended_audit()), AREC(), allow_synthetic_audit=True)
+    listed = {f["case_id"] for f in json.loads(data)["files"]}
+    assert len(listed) == 50 and not listed & {"2", "3", "11", "21"}
+
+
+@pytest.mark.parametrize("kw, match", [
+    (dict(canonical_of_group={"mrg001": "2", "mrg002": "10", "mrg003": "20"}), "lowest_numeric"),
+    (dict(canonical_of_group={"dup001": "1"}), "exactly the audit's duplicate groups"),
+    (dict(merged_candidates=(("1", "2", "3"), ("10", "11"))), "acknowledged"),
+    (dict(merged_candidates=(("1", "2", "3"), ("10", "11")), distinct_candidates=(("20", "21"),),
+          canonical_of_group={"mrg001": "1", "mrg002": "10"}), "duplicate_image_groups is 2"),
+    (dict(accepted_count_exceptions=("duplicate_image_groups",)), "matches the report"),
+    (dict(patient_rule="audit_evidence"), "identity evidence is not complete"),
+])
+def test_amended_builder_refuses(kw, match):
+    with pytest.raises(S.ReconciliationError, match=match):
+        abuild(**kw)
+
+
+def test_merging_needs_same_grid_decoded_sets_and_no_identity_evidence():
+    a = make_amended_audit()
+    a["cases"][10]["image"]["canonical_shape"] = [64, 64, 31]          # case 11
+    with pytest.raises(S.ReconciliationError, match="same canonical grid"):
+        abuild(a)
+    a = make_amended_audit()
+    a["cases"][20]["image"]["canonical_affine_native_units"] = _affine(0.8, 0.8, 3.0)   # case 21
+    with pytest.raises(S.ReconciliationError, match="same canonical grid"):
+        abuild(a)
+    a = make_amended_audit()
+    a["near_duplicates"] = [{"cases": ["30", "31"]}]
+    with pytest.raises(S.ReconciliationError, match="never near-duplicate"):
+        abuild(a, merged_candidates=(("1", "2", "3"), ("10", "11"), ("20", "21"), ("30", "31")))
+    a = make_amended_audit()
+    a["cases"][40]["patient_id"] = "P041"
+    with pytest.raises(S.ReconciliationError, match="no identity evidence"):
+        abuild(a)
+    a = make_amended_audit()
+    a["identity"]["status"] = "partial"
+    with pytest.raises(S.ReconciliationError, match="no identity evidence"):
+        abuild(a)
+
+
+@pytest.mark.parametrize("kw", [
+    dict(merged_candidates=(("3", "4"),)),                                   # no amendment_reference
+    dict(patient_rule="unique_image"),                                      # no amendment_reference
+    dict(amendment_reference="amend-1"),                                    # reference without amendment
+    dict(patient_rule="guess", amendment_reference="amend-1"),
+    dict(merged_candidates=(("3",),), amendment_reference="amend-1"),
+    dict(merged_candidates=(("3", "4"), ("4", "3")), amendment_reference="amend-1"),
+    dict(merged_candidates=(("3", "4"),), distinct_candidates=(("3", "4"),), amendment_reference="amend-1"),
+    dict(patient_rule="unique_image", amendment_reference="../x"),
+])
+def test_amendment_inputs_are_validated(kw):
+    with pytest.raises(S.ReconciliationError):
+        REC(**kw)
+
+
+def test_unamended_behaviour_is_unchanged():
+    # The original fixture still builds byte for byte the same with default amendment fields.
+    assert build().manifest_bytes() == S.build_real_split(
+        B(make_audit()), REC(merged_candidates=(), patient_rule="audit_evidence", amendment_reference=None),
+        allow_synthetic_audit=True).manifest_bytes()
+
+
+# --------------------------------------------------------------------------
 # Allowed-transfer manifest
 # --------------------------------------------------------------------------
 

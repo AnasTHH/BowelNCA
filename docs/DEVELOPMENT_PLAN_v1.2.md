@@ -105,6 +105,7 @@ Implement as a versioned, tested, deterministic pipeline with zero dependency on
 3. Resample **in-plane to 1.25 mm**, retaining the original approximately 4.8-mm through-plane spacing unless separately amended. Use linear interpolation for intensities and nearest-neighbor for labels.
 4. Produce an image-derived provisional foreground mask, run N4 bias-field correction with fixed documented settings, derive/refine a body mask, and preserve all transform metadata.
 5. Clip body-foreground MRI intensities to per-volume 1st and 99th percentiles; normalize to [0,1]. Handle empty or uniform volumes explicitly.
+   - **Amendment D37 (24 Dec 2026):** one development run adds mild in-plane CLAHE after this step, with fixed settings and still one input channel; see `docs/DECISIONS.md`.
 6. Crop around the body bounding box; pad in-plane dimensions to a multiple of 16 and z to 32 only when the chosen OctreeNCA hierarchy actually supports this. Validate stride/level shapes, padded-voxel loss masking and memory on Xavier. Never assume model layout from prostate filenames alone.
 7. Cache preprocessed **MRI, label, body mask, spacing, affine, transform history and validity mask** in derived storage; cache *static* inputs only. Recompute Hessian features after per-sample augmentation.
 8. Provide tested inverse transforms to the original patient image grid for final 3D patient-level metrics. Confirm label interpolation stays nearest-neighbor for ground-truth categorical labels. Predictions follow D28: probability maps are interpolated **linearly** back to the original acquisition grid before discretization; Arms A and B use a binary threshold on the original grid (default 0.5 unless development data justify otherwise); Arm D interpolates its class probability maps and takes the argmax on the original grid; nnU-Net is evaluated with the equivalent procedure after its actual export behaviour is verified, not assumed; the threshold and evaluation policy are frozen before final testing; ground-truth categorical labels continue to use nearest-neighbour interpolation.
@@ -126,6 +127,10 @@ Until licensing is resolved, reference the upstream project as a separate checko
 | B | 4: MRI + tubeness + blobness + dominant scale | Binary jejunum-ileum vs background | Dice + BCE | **Primary proposed method**, B-A at n=40 |
 | D | Same 4 features as B | Four-class contextual labels, but score jejunum-ileum only | Dice + cross entropy | Secondary/exploratory anatomical-context arm |
 
+**Amendments D35 and D38 (22 and 24 Dec 2026):** the development runs of Arm D use the image channel alone, and the rerun with slice shifts uses 19 total channels so that it keeps the 14 hidden channels of Arm A; see `docs/DECISIONS.md`.
+
+**Amendment D39 (25 Dec 2026):** development runs may use the rebuilt v2 network and a compact U-Net yardstick, in a fixed order with a two-scan test before the full run, and may take up to 72 hours; see `docs/DECISIONS.md`.
+
 Compare A/B with matched patient splits, seed indices, training schedule, patch sizes, optimizer, augmentation distribution, update steps, postprocessing, threshold-selection policy and metric code. Changes necessitated by input width must be reported, along with actual parameter counts. B vs D alters output and supervision and therefore cannot be described as a feature-only ablation.
 
 ### 5.3 Feature definitions
@@ -145,6 +150,7 @@ Initial physical scales are **4, 8, 12 mm**; document whether each number repres
 - Sample a single conservative geometric augmentation per **whole coronal volume**: in-plane rotation up to +/-10 degrees and scaling by 0.9-1.1 around the body, with deterministic seed for reproducibility. Do not rotate indiscriminately through the thick-slice axis; verify the plane with the RAS affine.
 - Apply **the same** geometric transform to MRI (linear interpolation), reference masks (nearest-neighbor), and image-derived body/validity masks (nearest-neighbor). Use a fixed physical output-grid convention and log the transform parameters. Reject transformations that crop target anatomy.
 - Apply intensity gamma/noise to the warped MRI **before** Hessian generation; regenerate tubeness/blobness/scale after both geometric and intensity transforms. Do not rotate or interpolate cached pre-augmentation Hessian maps as substitutes for recalculation.
+- **Amendment D36 (23 Dec 2026):** development runs after this date may add one random whole-slice shift of up to 3 slices along the slice axis, with padded slices excluded from the loss; see `docs/DECISIONS.md`.
 - Generate volume-consistent features before sampling training patches. MRI-only Arm A uses identical MRI/label augmentation distributions; A simply omits the three derived channels.
 - No left-right flips by default. Validation/test have no stochastic augmentation. Include synthetic phantom and visual feature-alignment tests in CI or local tests.
 
